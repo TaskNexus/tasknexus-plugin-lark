@@ -13,7 +13,7 @@ from rest_framework_simplejwt.tokens import RefreshToken
 
 from users.models import ExternalUserIdentity
 
-from .approval_service import handle_card_action
+from .card_callback import dispatch_card_callback
 from .config_schema import (
     PLUGIN_ID,
     get_feishu_runtime_credentials,
@@ -212,7 +212,7 @@ class FeishuCardCallbackView(View):
             or ""
         ).strip()
 
-        result = handle_card_action(
+        result = dispatch_card_callback(
             value=value,
             operator_open_id=operator_open_id,
             message_id=message_id,

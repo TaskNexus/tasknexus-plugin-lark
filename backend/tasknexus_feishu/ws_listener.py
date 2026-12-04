@@ -5,14 +5,13 @@ import threading
 
 from time_utils.utils import now
 
-from .approval_service import handle_card_action
+from .card_callback import dispatch_card_callback
 from .config_schema import (
     CALLBACK_MODE_LONG_CONNECTION,
     get_feishu_config_version,
     get_feishu_runtime_credentials,
     set_feishu_ws_status,
 )
-from .ws_bridge import forward_to_legacy_ws_client
 
 logger = logging.getLogger("django")
 
@@ -52,22 +51,7 @@ def dispatch_ws_card_event(data):
     )
 
     value, operator_open_id, message_id = _extract_card_action_payload(data)
-    client_id = str(value.get("client_id") or "").strip()
-    if client_id and not value.get("approval_id") and not value.get("node_id"):
-        forward_to_legacy_ws_client(
-            client_id,
-            {
-                "type": "card_callback",
-                "open_message_id": message_id,
-                "action": {
-                    "value": value,
-                    "open_id": operator_open_id,
-                },
-            },
-        )
-        return P2CardActionTriggerResponse({})
-
-    result = handle_card_action(
+    result = dispatch_card_callback(
         value=value,
         operator_open_id=operator_open_id,
         message_id=message_id,

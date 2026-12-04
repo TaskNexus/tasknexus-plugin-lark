@@ -12,7 +12,7 @@ import './style.css'
 
 const feishuPlugin = definePlugin({
   id: 'feishu',
-  version: '1.0.0',
+  version: '1.0.1',
   publicRoutes: [
     {
       path: 'feishu-callback',

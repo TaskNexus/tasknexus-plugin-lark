@@ -14,20 +14,14 @@ from .config_schema import FeishuGlobalConfigHandler, PLUGIN_ID
 class FeishuPlugin(TaskNexusPlugin):
     plugin_id = PLUGIN_ID
     name = "飞书集成"
-    version = "1.0.0"
+    version = "1.0.1"
     description = (
         "提供飞书扫码与 OAuth 登录、账号绑定、任务执行与人工介入卡片通知、"
-        "飞书成员参数控件、内置长连接卡片回调监听以及 4 个原生飞书通知/审批工作流组件。"
+        "飞书成员参数控件以及内置长连接卡片回调监听与 /feishu/ws 桥接。"
     )
 
     def get_django_apps(self) -> list[str]:
         return ["tasknexus_feishu.apps.FeishuConfig"]
-
-    def get_component_paths(self) -> list[str]:
-        return ["tasknexus_feishu.components"]
-
-    def get_celery_imports(self) -> list[str]:
-        return ["tasknexus_feishu.tasks"]
 
     def get_url_mounts(self) -> list[PluginUrlMount]:
         return [

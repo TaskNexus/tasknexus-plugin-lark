@@ -57,33 +57,6 @@ def require_tenant_access_token() -> str:
     return token
 
 
-def generate_qrcode_png_bytes(content: str) -> bytes:
-    import segno
-
-    qr = segno.make(content, error="m")
-    buffer = io.BytesIO()
-    qr.save(buffer, kind="png", scale=8, border=2)
-    return buffer.getvalue()
-
-
-def upload_image(image_bytes: bytes, image_type: str = "message", access_token: str | None = None) -> str:
-    token = access_token or require_tenant_access_token()
-    response = requests.post(
-        f"{FEISHU_BASE_URL}/im/v1/images",
-        headers={"Authorization": f"Bearer {token}"},
-        data={"image_type": image_type},
-        files={"image": ("qrcode.png", image_bytes, "image/png")},
-        timeout=15,
-    )
-    data = response.json()
-    if response.status_code != 200 or data.get("code") != 0:
-        raise FeishuApiError(f"上传飞书图片失败: {data.get('msg') or response.text[:200]}")
-    image_key = str((data.get("data") or {}).get("image_key") or "").strip()
-    if not image_key:
-        raise FeishuApiError("飞书图片上传成功但未返回 image_key。")
-    return image_key
-
-
 def build_markdown_card(
     title: str,
     content: str,

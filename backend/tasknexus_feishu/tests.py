@@ -1,5 +1,5 @@
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
 from django.test import TestCase
@@ -8,18 +8,8 @@ from rest_framework.test import APITestCase
 from plugin_system.models import PluginGlobalConfig
 from users.models import ExternalUserIdentity
 
-from .approval_service import (
-    create_group_approval_session,
-    create_private_approval_session,
-    expire_approval_session,
-    handle_card_action,
-)
-from .components.collections.feishu_notify import (
-    FeishuGroupNotifyService,
-    FeishuPrivateNotifyService,
-)
+from .card_callback import dispatch_card_callback
 from .config_schema import FeishuGlobalConfigHandler, get_feishu_runtime_credentials
-from .models import FeishuApprovalSession
 from .notifications import _collect_feishu_open_ids
 from .oauth import find_or_create_feishu_user, get_feishu_binding_status, unbind_feishu_account
 from .ws_listener import dispatch_ws_card_event
@@ -78,138 +68,7 @@ class FeishuConfigAndOAuthTests(TestCase):
         self.assertFalse(get_feishu_binding_status(existing)["bound"])
 
 
-class FeishuApprovalAndComponentsTests(TestCase):
-    @patch("tasknexus_feishu.approval_service._schedule_timeout_task")
-    @patch("tasknexus_feishu.approval_service.send_interactive_card", return_value={"message_id": "om_1"})
-    @patch("tasknexus_feishu.approval_service._invoke_bamboo_callback", return_value=(True, ""))
-    def test_group_approval_validates_operator_and_resolves_once(
-        self,
-        callback_mock,
-        send_mock,
-        schedule_mock,
-    ):
-        session = create_group_approval_session(
-            pipeline_id="pipe_1",
-            node_id="node_1",
-            node_version="v1",
-            chat_id="oc_chat_1",
-            approver_open_ids=["ou_approver_1"],
-            title="发布审批",
-            content="确认发布",
-            timeout_seconds=600,
-        )
-        schedule_mock.assert_called_once()
-        send_mock.assert_called_once()
-
-        denied = handle_card_action(
-            value={"approval_id": str(session.id), "decision": "1"},
-            operator_open_id="ou_stranger",
-        )
-        self.assertEqual(denied["toast"]["type"], "warning")
-        callback_mock.assert_not_called()
-
-        approved = handle_card_action(
-            value={"approval_id": str(session.id), "decision": "1"},
-            operator_open_id="ou_approver_1",
-        )
-        self.assertEqual(approved["toast"]["type"], "success")
-        self.assertIn("card", approved)
-        callback_mock.assert_called_once()
-        session.refresh_from_db()
-        self.assertEqual(session.status, FeishuApprovalSession.Statuses.APPROVED)
-
-        duplicate = handle_card_action(
-            value={"approval_id": str(session.id), "decision": "0"},
-            operator_open_id="ou_approver_1",
-        )
-        self.assertEqual(duplicate["toast"]["type"], "info")
-
-    @patch("tasknexus_feishu.approval_service._schedule_timeout_task")
-    @patch("tasknexus_feishu.approval_service.send_interactive_card", return_value={"message_id": "om_2"})
-    @patch("tasknexus_feishu.approval_service._invoke_bamboo_callback", return_value=(True, ""))
-    def test_private_approval_all_mode_waits_for_all_approvers(
-        self,
-        callback_mock,
-        send_mock,
-        schedule_mock,
-    ):
-        session = create_private_approval_session(
-            pipeline_id="pipe_2",
-            node_id="node_2",
-            node_version="v2",
-            approver_open_ids=["ou_1", "ou_2"],
-            title="双人审批",
-            content="请确认",
-            approval_mode=FeishuApprovalSession.ApprovalModes.ALL,
-        )
-        handle_card_action(
-            value={"approval_id": str(session.id), "decision": "1"},
-            operator_open_id="ou_1",
-        )
-        callback_mock.assert_not_called()
-
-        handle_card_action(
-            value={"approval_id": str(session.id), "decision": "1"},
-            operator_open_id="ou_2",
-        )
-        callback_mock.assert_called_once()
-        session.refresh_from_db()
-        self.assertEqual(session.status, FeishuApprovalSession.Statuses.APPROVED)
-
-    @patch("tasknexus_feishu.approval_service.update_card_message")
-    @patch("tasknexus_feishu.approval_service._invoke_bamboo_callback", return_value=(True, ""))
-    def test_expire_approval_session_marks_timed_out_and_calls_back(self, callback_mock, update_mock):
-        session = FeishuApprovalSession.objects.create(
-            node_id="node_timeout",
-            node_version="v1",
-            approver_open_ids=["ou_1"],
-            message_ids={"chat": "om_timeout"},
-        )
-        self.assertTrue(expire_approval_session(str(session.id)))
-        session.refresh_from_db()
-        self.assertEqual(session.status, FeishuApprovalSession.Statuses.TIMED_OUT)
-        update_mock.assert_called_once()
-        callback_mock.assert_called_once()
-
-    @patch("tasknexus_feishu.components.collections.feishu_notify.upload_image", return_value="img_key_1")
-    @patch("tasknexus_feishu.components.collections.feishu_notify.generate_qrcode_png_bytes", return_value=b"png")
-    @patch("tasknexus_feishu.components.collections.feishu_notify.require_tenant_access_token", return_value="tok")
-    @patch("tasknexus_feishu.components.collections.feishu_notify.send_interactive_card", return_value={"message_id": "om_notify"})
-    def test_group_and_private_notify_components(self, send_mock, token_mock, qr_mock, upload_mock):
-        class DummyData:
-            def __init__(self, inputs):
-                self._inputs = inputs
-                self.outputs = SimpleNamespace()
-
-            def get_one_of_inputs(self, key, default=None):
-                return self._inputs.get(key, default)
-
-            def set_outputs(self, key, value):
-                setattr(self.outputs, key, value)
-
-        group_data = DummyData(
-            {
-                "chat_id": "oc_group_1",
-                "title": "版本发布",
-                "content": "扫码下载",
-                "qrcode_content": "https://example.com/app",
-                "qrcode_width": 320,
-            }
-        )
-        self.assertTrue(FeishuGroupNotifyService().execute(group_data, DummyData({})))
-        self.assertEqual(group_data.outputs.result, "success")
-        self.assertEqual(group_data.outputs.message_id, "om_notify")
-
-        private_data = DummyData(
-            {
-                "open_ids": '["ou_a", "ou_b"]',
-                "title": "私聊通知",
-                "content": "内容",
-            }
-        )
-        self.assertTrue(FeishuPrivateNotifyService().execute(private_data, DummyData({})))
-        self.assertEqual(private_data.outputs.sent_count, 2)
-
+class FeishuNotificationsAndCallbackTests(TestCase):
     def test_collect_feishu_open_ids_from_notify_channels_and_platform_users(self):
         user = User.objects.create(username="bob")
         ExternalUserIdentity.objects.create(user=user, provider="feishu", external_id="ou_bob")
@@ -220,8 +79,8 @@ class FeishuApprovalAndComponentsTests(TestCase):
         )
         self.assertEqual(_collect_feishu_open_ids(fake_task), ["ou_bob", "ou_direct"])
 
-    @patch("tasknexus_feishu.ws_listener.forward_to_legacy_ws_client")
-    def test_ws_listener_forwards_legacy_client_id_events(self, forward_mock):
+    @patch("tasknexus_feishu.card_callback.forward_to_legacy_ws_client")
+    def test_ws_listener_forwards_client_id_events_to_ws_bridge(self, forward_mock):
         event = SimpleNamespace(
             event=SimpleNamespace(
                 action=SimpleNamespace(value={"client_id": "legacy-1", "decision": "1"}),
@@ -230,7 +89,27 @@ class FeishuApprovalAndComponentsTests(TestCase):
             )
         )
         dispatch_ws_card_event(event)
-        forward_mock.assert_called_once()
+        forward_mock.assert_called_once_with(
+            "legacy-1",
+            {
+                "type": "card_callback",
+                "open_message_id": "om_legacy",
+                "action": {
+                    "value": {"client_id": "legacy-1", "decision": "1"},
+                    "open_id": "ou_legacy",
+                },
+            },
+        )
+
+    @patch("tasknexus_feishu.card_callback._callback_bamboo_node", return_value=(True, ""))
+    def test_dispatch_card_callback_forwards_generic_bamboo_node_callback(self, callback_mock):
+        result = dispatch_card_callback(
+            value={"node_id": "node_1", "node_version": "v1", "decision": "1"},
+            operator_open_id="ou_approver",
+            message_id="om_1",
+        )
+        self.assertEqual(result["toast"]["type"], "success")
+        callback_mock.assert_called_once()
 
 
 class FeishuViewsTests(APITestCase):
