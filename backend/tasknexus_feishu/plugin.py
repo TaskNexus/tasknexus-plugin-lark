@@ -14,7 +14,7 @@ from .config_schema import FeishuGlobalConfigHandler, PLUGIN_ID
 class FeishuPlugin(TaskNexusPlugin):
     plugin_id = PLUGIN_ID
     name = "飞书集成"
-    version = "1.0.2"
+    version = "1.0.3"
     description = (
         "提供飞书扫码与 OAuth 登录、账号绑定、任务执行与人工介入卡片通知、"
         "飞书成员参数控件以及内置长连接卡片回调监听与 /feishu/ws 桥接。"

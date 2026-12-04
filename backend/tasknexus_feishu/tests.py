@@ -1,3 +1,4 @@
+import asyncio
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -100,6 +101,31 @@ class FeishuNotificationsAndCallbackTests(TestCase):
                 },
             },
         )
+
+    @patch("tasknexus_feishu.ws_bridge.get_channel_layer")
+    def test_ws_listener_works_inside_running_asyncio_event_loop(self, get_layer_mock):
+        sent = []
+
+        class DummyChannelLayer:
+            async def group_send(self, group, message):
+                sent.append((group, message))
+
+        get_layer_mock.return_value = DummyChannelLayer()
+        event = SimpleNamespace(
+            event=SimpleNamespace(
+                action=SimpleNamespace(value={"client_id": "legacy-async", "decision": "1"}),
+                operator=SimpleNamespace(open_id="ou_async"),
+                context=SimpleNamespace(open_message_id="om_async"),
+            )
+        )
+
+        async def invoke_from_loop():
+            return dispatch_ws_card_event(event)
+
+        asyncio.run(invoke_from_loop())
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0][0], "feishu_legacy_ws_legacy-async")
+        self.assertEqual(sent[0][1]["payload"]["action"]["open_id"], "ou_async")
 
     @patch("tasknexus_feishu.card_callback._callback_bamboo_node", return_value=(True, ""))
     def test_dispatch_card_callback_forwards_generic_bamboo_node_callback(self, callback_mock):

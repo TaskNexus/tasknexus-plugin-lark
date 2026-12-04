@@ -1,8 +1,10 @@
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import logging
 import threading
 
+from django.db import close_old_connections
 from time_utils.utils import now
 
 from .card_callback import dispatch_card_callback
@@ -17,6 +19,26 @@ logger = logging.getLogger("django")
 
 POLL_INTERVAL_SECONDS = 5
 HEARTBEAT_INTERVAL_SECONDS = 25
+_CARD_CALLBACK_EXECUTOR = ThreadPoolExecutor(
+    max_workers=4,
+    thread_name_prefix="feishu-card-callback",
+)
+
+
+def _run_card_callback_in_worker(
+    value: dict,
+    operator_open_id: str,
+    message_id: str,
+) -> dict:
+    close_old_connections()
+    try:
+        return dispatch_card_callback(
+            value=value,
+            operator_open_id=operator_open_id,
+            message_id=message_id,
+        )
+    finally:
+        close_old_connections()
 
 
 def _credentials_fingerprint(credentials: dict) -> str:
@@ -51,11 +73,12 @@ def dispatch_ws_card_event(data):
     )
 
     value, operator_open_id, message_id = _extract_card_action_payload(data)
-    result = dispatch_card_callback(
-        value=value,
-        operator_open_id=operator_open_id,
-        message_id=message_id,
-    )
+    result = _CARD_CALLBACK_EXECUTOR.submit(
+        _run_card_callback_in_worker,
+        value,
+        operator_open_id,
+        message_id,
+    ).result()
     response = P2CardActionTriggerResponse({})
     toast_data = result.get("toast")
     if isinstance(toast_data, dict):
