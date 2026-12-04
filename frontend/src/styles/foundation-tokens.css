@@ -1,0 +1,66 @@
+@custom-variant dark (&:where([data-theme='dark'], [data-theme='dark'] *));
+
+@theme reference {
+  --font-sans:
+    'Google Sans Flex', 'Google Sans', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI',
+    Roboto, 'PingFang SC', 'Microsoft YaHei UI', 'Microsoft YaHei', 'Noto Sans SC', 'Noto Sans',
+    Arial, sans-serif;
+  --font-mono:
+    'Google Sans Code', 'Sarasa Mono SC', ui-monospace, SFMono-Regular, Menlo, Consolas,
+    'Microsoft YaHei', monospace;
+
+  --text-2xs: 0.625rem;
+  --text-2xs--line-height: 0.75rem;
+
+  --breakpoint-tablet: 640px;
+  --breakpoint-pc: 769px;
+  --breakpoint-2k: 2560px;
+
+  --shadow-xs: 0 1px 2px 0 var(--shadow-color-2);
+  --shadow-sm: 0 1px 2px 0 var(--shadow-color-3), 0 1px 3px 0 var(--shadow-color-5);
+  --shadow-md: 0 2px 4px -2px var(--shadow-color-3), 0 4px 8px -2px var(--shadow-color-5);
+  --shadow-lg: 0 4px 6px -2px var(--shadow-color-1), 0 12px 16px -4px var(--shadow-color-4);
+  --shadow-xl: 0 8px 8px -4px var(--shadow-color-1), 0 20px 24px -4px var(--shadow-color-4);
+  --shadow-2xl: 0 24px 48px -12px var(--shadow-color-7);
+  --shadow-3xl: 0 32px 64px -12px var(--shadow-color-6);
+  --shadow-popover: 0 12px 16px -4px var(--shadow-color-5), 0 4px 6px -2px var(--shadow-color-1);
+  --shadow-primary-button:
+    0 2px 2px -1px rgb(0 0 0 / 0.12), 0 1px 1px -1px rgb(0 0 0 / 0.12),
+    0 0 0 0.5px rgb(9 9 11 / 0.05), inset 0 -6px 12px -4px rgb(9 9 11 / 0.04),
+    inset 0 1px 0 0 rgb(255 255 255 / 0.16), inset 0 0 0 1px rgb(255 255 255 / 0.08);
+
+  --ease-standard: cubic-bezier(0.2, 0, 0, 1);
+  --ease-emphasized: cubic-bezier(0.22, 1, 0.36, 1);
+
+  --animate-fade-in: fade-in 0.15s ease-out backwards;
+  --animate-pop-in: pop-in 0.15s var(--ease-standard) backwards;
+  --animate-slide-in-right: slide-in-right 0.22s var(--ease-emphasized) backwards;
+}
+
+@utility glass-active {
+  position: relative;
+  color: var(--color-text-accent);
+  background-image: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--color-state-accent-solid) 12%, transparent) 0%,
+    color-mix(in srgb, var(--color-state-accent-solid) 7%, transparent) 100%
+  );
+  box-shadow:
+    inset 0 0.75px 0 0 color-mix(in srgb, var(--color-state-accent-solid) 22%, transparent),
+    inset 0 -0.5px 0 0 color-mix(in srgb, var(--color-state-accent-solid) 10%, transparent),
+    0 1px 2px -1px color-mix(in srgb, var(--color-state-accent-solid) 24%, transparent);
+}
+
+@utility scrollbar-none {
+  scrollbar-width: none;
+  &::-webkit-scrollbar {
+    display: none;
+  }
+}
+
+@utility focus-ring {
+  outline: none;
+  &:focus-visible {
+    box-shadow: 0 0 0 2px var(--color-state-accent-solid);
+  }
+}

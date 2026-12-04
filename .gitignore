@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+*.pyo
+dist/
+frontend/node_modules/
+frontend/dist/
+.pytest_cache/

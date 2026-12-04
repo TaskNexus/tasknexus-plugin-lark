@@ -1,0 +1,7 @@
+@import 'tailwindcss/theme' reference;
+@import 'tailwindcss/utilities' layer(utilities);
+@plugin '@iconify/tailwind4';
+
+@import './styles/foundation-tokens.css';
+@import './styles/theme.css';
+@import './styles/typography.css';

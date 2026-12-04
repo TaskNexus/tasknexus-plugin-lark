@@ -1,0 +1,401 @@
+@utility system-2xs-regular {
+  font-size: 0.625rem;
+  line-height: 0.75rem;
+  font-weight: 400;
+}
+
+@utility system-2xs-regular-uppercase {
+  font-size: 0.625rem;
+  line-height: 0.75rem;
+  font-weight: 400;
+  text-transform: uppercase;
+}
+
+@utility system-2xs-medium {
+  font-size: 0.625rem;
+  line-height: 0.75rem;
+  font-weight: 500;
+}
+
+@utility system-2xs-medium-uppercase {
+  font-size: 0.625rem;
+  line-height: 0.75rem;
+  font-weight: 500;
+  text-transform: uppercase;
+}
+
+@utility system-2xs-semibold {
+  font-size: 0.625rem;
+  line-height: 0.75rem;
+  font-weight: 600;
+}
+
+@utility system-2xs-semibold-uppercase {
+  font-size: 0.625rem;
+  line-height: 0.75rem;
+  font-weight: 600;
+  text-transform: uppercase;
+}
+
+@utility system-xs-regular {
+  font-size: 0.75rem;
+  line-height: 1rem;
+  font-weight: 400;
+}
+
+@utility system-xs-regular-uppercase {
+  font-size: 0.75rem;
+  line-height: 1rem;
+  font-weight: 400;
+  text-transform: uppercase;
+}
+
+@utility system-xs-medium {
+  font-size: 0.75rem;
+  line-height: 1rem;
+  font-weight: 500;
+}
+
+@utility system-xs-medium-uppercase {
+  font-size: 0.75rem;
+  line-height: 1rem;
+  font-weight: 500;
+  text-transform: uppercase;
+}
+
+@utility system-xs-semibold {
+  font-size: 0.75rem;
+  line-height: 1rem;
+  font-weight: 600;
+}
+
+@utility system-xs-semibold-uppercase {
+  font-size: 0.75rem;
+  line-height: 1rem;
+  font-weight: 600;
+  text-transform: uppercase;
+}
+
+@utility system-sm-regular {
+  font-size: 0.8125rem;
+  line-height: 1rem;
+  font-weight: 400;
+}
+
+@utility system-sm-regular-uppercase {
+  font-size: 0.8125rem;
+  line-height: 1rem;
+  font-weight: 400;
+  text-transform: uppercase;
+}
+
+@utility system-sm-medium {
+  font-size: 0.8125rem;
+  line-height: 1rem;
+  font-weight: 500;
+}
+
+@utility system-sm-medium-uppercase {
+  font-size: 0.8125rem;
+  line-height: 1rem;
+  font-weight: 500;
+  text-transform: uppercase;
+}
+
+@utility system-sm-semibold {
+  font-size: 0.8125rem;
+  line-height: 1rem;
+  font-weight: 600;
+}
+
+@utility system-sm-semibold-uppercase {
+  font-size: 0.8125rem;
+  line-height: 1rem;
+  font-weight: 600;
+  text-transform: uppercase;
+}
+
+@utility system-md-regular {
+  font-size: 0.875rem;
+  line-height: 1.25rem;
+  font-weight: 400;
+}
+
+@utility system-md-regular-uppercase {
+  font-size: 0.875rem;
+  line-height: 1.25rem;
+  font-weight: 400;
+  text-transform: uppercase;
+}
+
+@utility system-md-medium {
+  font-size: 0.875rem;
+  line-height: 1.25rem;
+  font-weight: 500;
+}
+
+@utility system-md-medium-uppercase {
+  font-size: 0.875rem;
+  line-height: 1.25rem;
+  font-weight: 500;
+  text-transform: uppercase;
+}
+
+@utility system-md-semibold {
+  font-size: 0.875rem;
+  line-height: 1.25rem;
+  font-weight: 600;
+}
+
+@utility system-md-semibold-uppercase {
+  font-size: 0.875rem;
+  line-height: 1.25rem;
+  font-weight: 600;
+  text-transform: uppercase;
+}
+
+@utility system-xl-regular {
+  font-size: 1rem;
+  line-height: 1.5rem;
+  font-weight: 400;
+}
+
+@utility system-xl-regular-uppercase {
+  font-size: 1rem;
+  line-height: 1.5rem;
+  font-weight: 400;
+  text-transform: uppercase;
+}
+
+@utility system-xl-medium {
+  font-size: 1rem;
+  line-height: 1.5rem;
+  font-weight: 500;
+}
+
+@utility system-xl-medium-uppercase {
+  font-size: 1rem;
+  line-height: 1.5rem;
+  font-weight: 500;
+  text-transform: uppercase;
+}
+
+@utility system-xl-semibold {
+  font-size: 1rem;
+  line-height: 1.5rem;
+  font-weight: 600;
+}
+
+@utility system-xl-semibold-uppercase {
+  font-size: 1rem;
+  line-height: 1.5rem;
+  font-weight: 600;
+  text-transform: uppercase;
+}
+
+@utility system-kbd {
+  font-size: 0.75rem;
+  line-height: 1rem;
+  font-weight: 500;
+}
+
+@utility body-xs-regular {
+  font-size: 0.75rem;
+  line-height: 1rem;
+  font-weight: 400;
+}
+
+@utility body-xs-medium {
+  font-size: 0.75rem;
+  line-height: 1rem;
+  font-weight: 500;
+}
+
+@utility body-sm-regular {
+  font-size: 0.8125rem;
+  line-height: 1rem;
+  font-weight: 400;
+}
+
+@utility body-sm-medium {
+  font-size: 0.8125rem;
+  line-height: 1rem;
+  font-weight: 500;
+}
+
+@utility body-md-regular {
+  font-size: 0.875rem;
+  line-height: 1.25rem;
+  font-weight: 400;
+}
+
+@utility body-md-medium {
+  font-size: 0.875rem;
+  line-height: 1.25rem;
+  font-weight: 500;
+}
+
+@utility body-lg-regular {
+  font-size: 0.9375rem;
+  line-height: 1.25rem;
+  font-weight: 400;
+}
+
+@utility body-lg-medium {
+  font-size: 0.9375rem;
+  line-height: 1.25rem;
+  font-weight: 500;
+}
+
+@utility body-xl-regular {
+  font-size: 1rem;
+  line-height: 1.5rem;
+  font-weight: 400;
+}
+
+@utility body-xl-medium {
+  font-size: 1rem;
+  line-height: 1.5rem;
+  font-weight: 500;
+}
+
+@utility body-2xl-regular {
+  font-size: 1.125rem;
+  line-height: 1.5;
+  font-weight: 400;
+}
+
+@utility body-2xl-medium {
+  font-size: 1.125rem;
+  line-height: 1.5;
+  font-weight: 500;
+}
+
+@utility code-xs-regular {
+  font-size: 0.75rem;
+  line-height: 1.5;
+  font-weight: 400;
+  font-family: var(--font-mono);
+}
+
+@utility code-sm-regular {
+  font-size: 0.8125rem;
+  line-height: 1.5;
+  font-weight: 400;
+  font-family: var(--font-mono);
+}
+
+@utility code-sm-semibold {
+  font-size: 0.8125rem;
+  line-height: 1.5;
+  font-weight: 600;
+  font-family: var(--font-mono);
+}
+
+@utility title-xs-semi-bold {
+  font-size: 0.75rem;
+  line-height: 1rem;
+  font-weight: 600;
+}
+
+@utility title-xs-bold {
+  font-size: 0.75rem;
+  line-height: 1rem;
+  font-weight: 700;
+}
+
+@utility title-sm-semi-bold {
+  font-size: 0.8125rem;
+  line-height: 1rem;
+  font-weight: 600;
+}
+
+@utility title-sm-bold {
+  font-size: 0.8125rem;
+  line-height: 1rem;
+  font-weight: 700;
+}
+
+@utility title-md-semi-bold {
+  font-size: 0.875rem;
+  line-height: 1.25rem;
+  font-weight: 600;
+}
+
+@utility title-md-bold {
+  font-size: 0.875rem;
+  line-height: 1.25rem;
+  font-weight: 700;
+}
+
+@utility title-lg-semi-bold {
+  font-size: 0.9375rem;
+  line-height: 1.2;
+  font-weight: 600;
+}
+
+@utility title-lg-bold {
+  font-size: 0.9375rem;
+  line-height: 1.2;
+  font-weight: 700;
+}
+
+@utility title-xl-semi-bold {
+  font-size: 1rem;
+  line-height: 1.2;
+  font-weight: 600;
+}
+
+@utility title-xl-bold {
+  font-size: 1rem;
+  line-height: 1.2;
+  font-weight: 700;
+}
+
+@utility title-2xl-semi-bold {
+  font-size: 1.125rem;
+  line-height: 1.2;
+  font-weight: 600;
+}
+
+@utility title-2xl-bold {
+  font-size: 1.125rem;
+  line-height: 1.2;
+  font-weight: 700;
+}
+
+@utility title-3xl-semi-bold {
+  font-size: 1.25rem;
+  line-height: 1.2;
+  font-weight: 600;
+}
+
+@utility title-3xl-bold {
+  font-size: 1.25rem;
+  line-height: 1.2;
+  font-weight: 700;
+}
+
+@utility title-4xl-semi-bold {
+  font-size: 1.5rem;
+  line-height: 1.2;
+  font-weight: 600;
+}
+
+@utility title-4xl-bold {
+  font-size: 1.5rem;
+  line-height: 1.2;
+  font-weight: 700;
+}
+
+@utility title-5xl-semi-bold {
+  font-size: 1.875rem;
+  line-height: 1.2;
+  font-weight: 600;
+}
+
+@utility title-5xl-bold {
+  font-size: 1.875rem;
+  line-height: 1.2;
+  font-weight: 700;
+}
