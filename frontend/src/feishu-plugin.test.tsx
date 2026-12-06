@@ -1,12 +1,15 @@
 import {
+  buildFeishuChatOptions,
   buildFeishuOptionsFromBoundUsers,
   buildFeishuOptionsFromMembers,
+  mergeFeishuUserOptions,
+  parseFeishuChatIds,
   parseFeishuOpenIds,
 } from '@/features/param-control/feishu-open-id-helpers'
 import feishuPlugin from '@/index'
 
 describe('tasknexus-plugin-lark frontend plugin', () => {
-  it('exports complete plugin metadata and all v2.1.0 extension points', () => {
+  it('exports complete plugin metadata and all v2.5.0 extension points', () => {
     expect(feishuPlugin.id).toBe('feishu')
     expect(feishuPlugin.version).toBe(__TASKNEXUS_PLUGIN_VERSION__)
     expect(feishuPlugin.publicRoutes).toHaveLength(1)
@@ -14,49 +17,84 @@ describe('tasknexus-plugin-lark frontend plugin', () => {
     expect(feishuPlugin.auth?.loginMode?.key).toBe('feishu-qrcode')
     expect(feishuPlugin.auth?.loginButton).toBeDefined()
     expect(feishuPlugin.settings?.general).toHaveLength(1)
+    expect(feishuPlugin.settings?.project).toHaveLength(1)
     expect(feishuPlugin.personalIntegrations).toHaveLength(1)
     expect(feishuPlugin.taskCreate?.notifyChannel?.channelKey).toBe('feishu')
-    expect(feishuPlugin.paramControls?.[0].type).toBe('feishu_open_id')
+    expect(feishuPlugin.paramControls?.map((item) => item.type)).toEqual([
+      'feishu_open_id',
+      'feishu_user',
+      'feishu_chat_id',
+      'feishu_chat_ids',
+    ])
+    expect(feishuPlugin.thirdPartyAccounts?.[0].key).toBe('feishu')
   })
 
-  it('builds task notify summary only when enabled', () => {
+  it('builds task notify summary for users and group chats when enabled', () => {
     const getSummary = feishuPlugin.taskCreate!.notifyChannel!.getSummary!
     expect(getSummary(undefined)).toBeNull()
     expect(getSummary({ enabled: false, targets: ['ou_1'] })).toBeNull()
     expect(getSummary({ enabled: true, targets: ['ou_1', 'ou_2'] })).toBe('飞书通知 2 人')
+    expect(getSummary({ enabled: true, targets: [], chat_ids: ['oc_1'] })).toBe('飞书通知 1 群')
+    expect(
+      getSummary({ enabled: true, targets: ['ou_1', 'oc_2'], chat_ids: ['oc_1'] }),
+    ).toBe('飞书通知 1 人 · 2 群')
   })
 
-  it('parses open_id lists and extracts external_identities from project members', () => {
+  it('parses open_ids, chat_ids, and merges member, bound, and directory users', () => {
     expect(parseFeishuOpenIds('ou_1, ou_2')).toEqual(['ou_1', 'ou_2'])
     expect(parseFeishuOpenIds(['ou_3', ' '])).toEqual(['ou_3'])
     expect(parseFeishuOpenIds('${approver}')).toEqual([])
+    expect(parseFeishuChatIds('oc_1, oc_2')).toEqual(['oc_1', 'oc_2'])
+    expect(parseFeishuChatIds('["oc_3"]')).toEqual(['oc_3'])
+    expect(parseFeishuChatIds('${chat}')).toEqual([])
+
+    const memberOptions = buildFeishuOptionsFromMembers([
+      {
+        id: 1,
+        user: 10,
+        username: 'lilei',
+        first_name: '李雷',
+        role: 'DEVELOPER',
+        external_identities: {
+          feishu: { external_id: 'ou_1', display_name: 'Lei' },
+        },
+      },
+      {
+        id: 2,
+        user: 11,
+        username: 'hanmeimei',
+        role: 'REPORTER',
+        external_identities: {},
+      },
+    ])
+    expect(memberOptions).toEqual([{ value: 'ou_1', label: 'Lei (李雷)' }])
+
+    const boundOptions = buildFeishuOptionsFromBoundUsers([
+      { id: 1, username: 'alice', first_name: 'Alice', feishu_name: 'Alice', feishu_openid: 'ou_a' },
+    ])
+    expect(boundOptions).toEqual([{ value: 'ou_a', label: 'Alice' }])
+
+    const merged = mergeFeishuUserOptions(
+      memberOptions,
+      [{ id: 1, username: 'alice', first_name: 'Alice', feishu_name: 'Alice', feishu_openid: 'ou_a' }],
+      [
+        { open_id: 'ou_1', name: 'Duplicate' },
+        { open_id: 'ou_dir', name: '张敏' },
+      ],
+    )
+    expect(merged).toHaveLength(3)
+    expect(new Set(merged.map((item) => item.value))).toEqual(new Set(['ou_a', 'ou_1', 'ou_dir']))
+    expect(merged.find((item) => item.value === 'ou_1')?.label).toBe('Lei (李雷)')
 
     expect(
-      buildFeishuOptionsFromMembers([
-        {
-          id: 1,
-          user: 10,
-          username: 'lilei',
-          first_name: '李雷',
-          role: 'DEVELOPER',
-          external_identities: {
-            feishu: { external_id: 'ou_1', display_name: 'Lei' },
-          },
-        },
-        {
-          id: 2,
-          user: 11,
-          username: 'hanmeimei',
-          role: 'REPORTER',
-          external_identities: {},
-        },
-      ]),
-    ).toEqual([{ value: 'ou_1', label: 'Lei (李雷)' }])
-
-    expect(
-      buildFeishuOptionsFromBoundUsers([
-        { id: 1, username: 'alice', first_name: 'Alice', feishu_name: 'Alice', feishu_openid: 'ou_a' },
-      ]),
-    ).toEqual([{ value: 'ou_a', label: 'Alice' }])
+      buildFeishuChatOptions([{ chat_id: 'oc_1', name: '发版群', description: '通知' }]),
+    ).toEqual([
+      {
+        value: 'oc_1',
+        label: '发版群',
+        description: 'oc_1 · 通知',
+        icon: 'icon-[ri--group-line]',
+      },
+    ])
   })
 })

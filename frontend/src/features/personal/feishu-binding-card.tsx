@@ -15,29 +15,131 @@ import {
   toast,
 } from '@tasknexus/plugin-sdk'
 import { FEISHU_BIND_STATE_PREFIX } from '@/features/auth/feishu-callback-page'
-import { feishuApi, feishuKeys, type FeishuBindingStatus } from '@/service/feishu'
+import {
+  feishuApi,
+  feishuKeys,
+  type FeishuBindingStatus,
+} from '@/service/feishu'
+
+function BindingDetails({
+  binding,
+  busy,
+  unbinding,
+  bindingAction,
+  onBind,
+  onUnbind,
+}: {
+  binding: FeishuBindingStatus
+  busy: boolean
+  unbinding: boolean
+  bindingAction: boolean
+  onBind: () => void
+  onUnbind: () => void
+}) {
+  const { t } = useTranslation('feishu')
+
+  if (!binding.bound) {
+    return (
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <p className="text-text-tertiary system-sm-regular">{t('personal.unboundHint')}</p>
+        <Button
+          variant="primary"
+          loading={bindingAction}
+          disabled={busy || binding.configured === false}
+          onClick={onBind}
+        >
+          <span className="icon-[ri--message-3-line] size-4" />
+          {t('personal.bind')}
+        </Button>
+      </div>
+    )
+  }
+
+  return (
+    <div className="flex flex-col gap-4">
+      <div className="flex items-center gap-4">
+        {binding.feishu_avatar_url ? (
+          <img
+            src={binding.feishu_avatar_url}
+            alt=""
+            className="size-11 shrink-0 rounded-full bg-background-section object-cover"
+          />
+        ) : (
+          <Avatar name={binding.feishu_name || 'FS'} size={40} className="size-11" />
+        )}
+        <div className="min-w-0">
+          <div className="truncate text-text-primary system-md-semibold">
+            {binding.feishu_name || binding.open_id}
+          </div>
+          <div className="truncate text-text-tertiary code-xs-regular">{binding.open_id}</div>
+        </div>
+      </div>
+      <dl className="grid grid-cols-[120px_1fr] gap-x-4 gap-y-2 system-xs-regular">
+        <dt className="text-text-tertiary">{t('personal.openId')}</dt>
+        <dd className="break-all text-text-secondary code-xs-regular">{binding.open_id || '-'}</dd>
+        {binding.scope && (
+          <>
+            <dt className="text-text-tertiary">{t('personal.scope')}</dt>
+            <dd className="break-all text-text-secondary">{binding.scope}</dd>
+          </>
+        )}
+        {binding.expires_at && (
+          <>
+            <dt className="text-text-tertiary">{t('personal.expiresAt')}</dt>
+            <dd className="text-text-secondary">{formatDateTime(binding.expires_at)}</dd>
+          </>
+        )}
+        <dt className="text-text-tertiary">{t('personal.updatedAt')}</dt>
+        <dd className="text-text-secondary">{formatDateTime(binding.updated_at)}</dd>
+      </dl>
+      <div className="flex items-center justify-end gap-2 border-t border-divider-subtle pt-3">
+        <Button
+          size="small"
+          tone="destructive"
+          disabled={busy}
+          loading={unbinding}
+          onClick={onUnbind}
+        >
+          {t('personal.unbind')}
+        </Button>
+        <Button
+          size="small"
+          variant="primary"
+          loading={bindingAction}
+          disabled={busy || binding.configured === false}
+          onClick={onBind}
+        >
+          {t('personal.reauthorize')}
+        </Button>
+      </div>
+    </div>
+  )
+}
 
 export function FeishuBindingCard() {
   const { t } = useTranslation('feishu')
   const queryClient = useQueryClient()
   const [params, setParams] = useSearchParams()
   const handledRef = useRef(false)
-  const statusQuery = useQuery({
-    queryKey: feishuKeys.bindingStatus(),
-    queryFn: feishuApi.bindingStatus,
+  const accountsQuery = useQuery({
+    queryKey: feishuKeys.accounts(),
+    queryFn: feishuApi.accounts,
   })
 
   useEffect(() => {
     if (params.get('feishu') !== 'bound' || handledRef.current) return
     handledRef.current = true
-    void queryClient.invalidateQueries({ queryKey: feishuKeys.bindingStatus() })
+    void queryClient.invalidateQueries({ queryKey: feishuKeys.all })
     const next = new URLSearchParams(params)
     next.delete('feishu')
     setParams(next, { replace: true })
   }, [params, setParams, queryClient])
 
   const bindMutation = useMutation({
-    mutationFn: () => feishuApi.loginUrl(`${FEISHU_BIND_STATE_PREFIX}${Date.now()}`),
+    mutationFn: (projectId?: number | null) =>
+      projectId
+        ? feishuApi.loginUrl(undefined, projectId)
+        : feishuApi.loginUrl(`${FEISHU_BIND_STATE_PREFIX}${Date.now()}`),
     onSuccess: (data) => {
       window.location.href = data.authorize_url
     },
@@ -47,9 +149,9 @@ export function FeishuBindingCard() {
   })
 
   const unbindMutation = useMutation({
-    mutationFn: feishuApi.unbind,
+    mutationFn: (projectId?: number | null) => feishuApi.unbind(projectId),
     onSuccess: () => {
-      queryClient.setQueryData<FeishuBindingStatus>(feishuKeys.bindingStatus(), { bound: false })
+      void queryClient.invalidateQueries({ queryKey: feishuKeys.all })
       toast.success(t('personal.unbindSuccess'))
     },
     onError: (error) => {
@@ -57,17 +159,18 @@ export function FeishuBindingCard() {
     },
   })
 
-  const binding = statusQuery.data
-  const busy = bindMutation.isPending || bindMutation.isSuccess || unbindMutation.isPending
-
-  const requestUnbind = async () => {
+  const requestUnbind = async (projectId?: number | null) => {
     const confirmed = await confirm({
       title: t('personal.unbindTitle'),
       description: t('personal.unbindDescription'),
       confirmText: t('personal.unbind'),
     })
-    if (confirmed) unbindMutation.mutate()
+    if (confirmed) unbindMutation.mutate(projectId)
   }
+
+  const globalBinding = accountsQuery.data?.global
+  const projectBindings = accountsQuery.data?.projects ?? []
+  const busy = bindMutation.isPending || bindMutation.isSuccess || unbindMutation.isPending
 
   return (
     <Panel className="overflow-hidden">
@@ -81,78 +184,81 @@ export function FeishuBindingCard() {
             <div className="text-text-tertiary system-xs-regular">{t('personal.description')}</div>
           </div>
         </div>
-        {binding && (
-          <Badge size="medium" tone={binding.bound ? 'green' : 'gray'}>
-            {binding.bound ? t('personal.bound') : t('personal.unbound')}
+        {globalBinding && (
+          <Badge size="medium" tone={globalBinding.bound ? 'green' : 'gray'}>
+            {globalBinding.bound ? t('personal.bound') : t('personal.unbound')}
           </Badge>
         )}
       </div>
-      <div className="p-5">
-        {statusQuery.isPending ? (
+
+      <div className="flex flex-col gap-5 p-5">
+        {accountsQuery.isPending ? (
           <Loading className="min-h-24" />
-        ) : statusQuery.isError ? (
+        ) : accountsQuery.isError ? (
           <Alert tone="error" title={t('personal.loadFailed')}>
-            {errorMessage(statusQuery.error)}
+            {errorMessage(accountsQuery.error)}
           </Alert>
-        ) : binding?.bound ? (
-          <div className="flex flex-col gap-5">
-            <div className="flex items-center gap-4">
-              {binding.feishu_avatar_url ? (
-                <img
-                  src={binding.feishu_avatar_url}
-                  alt=""
-                  className="size-12 shrink-0 rounded-full bg-background-section object-cover"
-                />
-              ) : (
-                <Avatar name={binding.feishu_name || 'FS'} size={40} className="size-12" />
-              )}
-              <div className="min-w-0">
-                <div className="truncate text-text-primary system-md-semibold">
-                  {binding.feishu_name || binding.open_id}
-                </div>
-                <div className="truncate text-text-tertiary code-xs-regular">{binding.open_id}</div>
-              </div>
-            </div>
-            <dl className="grid grid-cols-[120px_1fr] gap-x-4 gap-y-3 system-sm-regular">
-              <dt className="text-text-tertiary">{t('personal.openId')}</dt>
-              <dd className="break-all text-text-secondary code-xs-regular">{binding.open_id || '-'}</dd>
-              <dt className="text-text-tertiary">{t('personal.updatedAt')}</dt>
-              <dd className="text-text-secondary">{formatDateTime(binding.updated_at)}</dd>
-            </dl>
-            <div className="flex items-center justify-end gap-2 border-t border-divider-subtle pt-4">
-              <Button
-                tone="destructive"
-                disabled={busy}
-                loading={unbindMutation.isPending}
-                onClick={requestUnbind}
-              >
-                {t('personal.unbind')}
-              </Button>
-              <Button
-                variant="primary"
-                loading={bindMutation.isPending || bindMutation.isSuccess}
-                disabled={busy}
-                onClick={() => bindMutation.mutate()}
-              >
-                {t('personal.reauthorize')}
-              </Button>
-            </div>
-          </div>
         ) : (
-          <div className="flex flex-col gap-5">
-            <p className="text-text-tertiary system-sm-regular">{t('personal.unboundHint')}</p>
-            <div className="flex justify-end">
-              <Button
-                variant="primary"
-                loading={bindMutation.isPending || bindMutation.isSuccess}
-                disabled={busy}
-                onClick={() => bindMutation.mutate()}
-              >
-                <span className="icon-[ri--message-3-line] size-4" />
-                {t('personal.bind')}
-              </Button>
-            </div>
-          </div>
+          <>
+            {globalBinding && (
+              <div className="flex flex-col gap-3">
+                {projectBindings.length > 0 && (
+                  <div className="text-text-secondary system-xs-semibold">
+                    {t('personal.globalAccount')}
+                  </div>
+                )}
+                <BindingDetails
+                  binding={globalBinding}
+                  busy={busy}
+                  bindingAction={bindMutation.isPending && !bindMutation.variables}
+                  unbinding={unbindMutation.isPending && !unbindMutation.variables}
+                  onBind={() => bindMutation.mutate(null)}
+                  onUnbind={() => void requestUnbind(null)}
+                />
+              </div>
+            )}
+
+            {projectBindings.length > 0 && (
+              <div className="flex flex-col gap-3 border-t border-divider-subtle pt-4">
+                <div className="text-text-secondary system-xs-semibold">
+                  {t('personal.projectAccounts')}
+                </div>
+                {projectBindings.map((item) => (
+                  <div
+                    key={item.project_id}
+                    className="flex flex-col gap-3 rounded-xl border-[0.5px] border-divider-subtle bg-background-section/50 p-4"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex min-w-0 items-center gap-2">
+                        <span className="icon-[ri--folder-3-line] size-4 shrink-0 text-text-accent" />
+                        <span className="truncate text-text-primary system-sm-semibold">
+                          {item.project_name}
+                        </span>
+                      </div>
+                      <Badge
+                        size="small"
+                        tone={item.bound ? 'green' : item.configured ? 'gray' : 'orange'}
+                      >
+                        {item.bound
+                          ? t('personal.bound')
+                          : item.configured
+                            ? t('personal.unbound')
+                            : t('personal.unconfigured')}
+                      </Badge>
+                    </div>
+                    <BindingDetails
+                      binding={item}
+                      busy={busy}
+                      bindingAction={bindMutation.isPending && bindMutation.variables === item.project_id}
+                      unbinding={unbindMutation.isPending && unbindMutation.variables === item.project_id}
+                      onBind={() => bindMutation.mutate(item.project_id)}
+                      onUnbind={() => void requestUnbind(item.project_id)}
+                    />
+                  </div>
+                ))}
+              </div>
+            )}
+          </>
         )}
       </div>
     </Panel>

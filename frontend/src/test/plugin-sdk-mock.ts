@@ -21,13 +21,25 @@ export function listOf<T>(data: T[] | { results?: T[] }): T[] {
   return Array.isArray(data) ? data : (data.results ?? [])
 }
 
+export function buildPluginConfigPath(pluginId: string, options?: Record<string, unknown>) {
+  return `/plugins/${pluginId}/config${options?.projectId ? `?project=${options.projectId}` : ''}`
+}
+
+export function useCurrentProjectId() {
+  return null
+}
+
 export const pluginKeys = {
   globalConfig: (pluginId: string) => ['platform-plugins', 'global-config', pluginId] as const,
+  projectConfig: (pluginId: string, projectId: number | string) =>
+    ['platform-plugins', 'project-config', pluginId, projectId] as const,
 }
 
 export const pluginsApi = {
   getGlobalConfig: vi.fn(),
   updateGlobalConfig: vi.fn(),
+  getProjectConfig: vi.fn(),
+  updateProjectConfig: vi.fn(),
 }
 
 export const useAuthStore = {

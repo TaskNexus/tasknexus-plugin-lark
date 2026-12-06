@@ -5,6 +5,7 @@ import { AuthStatus, errorMessage, toast, useAuthStore } from '@tasknexus/plugin
 import { feishuApi } from '@/service/feishu'
 
 export const FEISHU_BIND_STATE_PREFIX = 'bind:'
+export const FEISHU_SERVER_BIND_STATE_PREFIX = 'feishu_bind:'
 
 export function FeishuCallbackPage() {
   const { t } = useTranslation('feishu')
@@ -19,8 +20,11 @@ export function FeishuCallbackPage() {
     if (!code || started.current) return
     started.current = true
 
-    if (state.startsWith(FEISHU_BIND_STATE_PREFIX)) {
-      feishuApi.bind(code).then(
+    const isBindState =
+      state.startsWith(FEISHU_BIND_STATE_PREFIX) ||
+      state.startsWith(FEISHU_SERVER_BIND_STATE_PREFIX)
+    if (isBindState) {
+      feishuApi.bind(code, state).then(
         () => {
           toast.success(t('auth.bindSuccess'))
           navigate('/?settings=integrations&feishu=bound', { replace: true })

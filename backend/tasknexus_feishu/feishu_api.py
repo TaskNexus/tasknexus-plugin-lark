@@ -1,60 +1,120 @@
-import io
+import base64
+import hashlib
+import hmac
 import json
 import logging
+import time
 
 from django.core.cache import cache
 import requests
 
-from .config_schema import get_feishu_runtime_credentials
+from .config_schema import (
+    DOMAIN_FEISHU,
+    URGENT_MODE_APP,
+    URGENT_MODE_PHONE,
+    URGENT_MODE_SMS,
+    build_chat_applink,
+    resolve_effective_feishu_credentials,
+    resolve_feishu_endpoints,
+)
 
 logger = logging.getLogger("django")
 
-FEISHU_BASE_URL = "https://open.feishu.cn/open-apis"
 TENANT_TOKEN_CACHE_PREFIX = "tasknexus:feishu:tenant_token:"
 TENANT_TOKEN_TTL_SECONDS = 5400
+CHATS_CACHE_PREFIX = "tasknexus:feishu:chats:"
+CHATS_CACHE_TTL_SECONDS = 60
+USERS_CACHE_PREFIX = "tasknexus:feishu:visible_users:"
+USERS_CACHE_TTL_SECONDS = 120
+EMAIL_MAP_CACHE_PREFIX = "tasknexus:feishu:email_open_id:"
+EMAIL_MAP_CACHE_TTL_SECONDS = 600
+MAX_FILE_UPLOAD_BYTES = 30 * 1024 * 1024
+VALID_FILE_TYPES = {"opus", "mp4", "pdf", "doc", "xls", "ppt", "stream"}
 
 
 class FeishuApiError(Exception):
     pass
 
 
-def get_tenant_access_token(force_refresh: bool = False) -> tuple[str | None, str | None]:
-    credentials = get_feishu_runtime_credentials()
-    app_id = credentials["app_id"]
-    app_secret = credentials["app_secret"]
+def _resolve_credentials_and_base_url(
+    project=None,
+    credentials: dict | None = None,
+) -> tuple[dict, str]:
+    resolved = credentials if isinstance(credentials, dict) else resolve_effective_feishu_credentials(project)
+    endpoints = resolved.get("endpoints") or resolve_feishu_endpoints(resolved.get("domain", DOMAIN_FEISHU))
+    return resolved, endpoints["open_base_url"]
+
+
+def get_tenant_access_token(
+    force_refresh: bool = False,
+    *,
+    project=None,
+    credentials: dict | None = None,
+) -> tuple[str | None, str | None]:
+    resolved, base_url = _resolve_credentials_and_base_url(project=project, credentials=credentials)
+    app_id = str(resolved.get("app_id") or "").strip()
+    app_secret = str(resolved.get("app_secret") or "").strip()
+    domain = str(resolved.get("domain") or DOMAIN_FEISHU)
 
     if not app_id or not app_secret:
         return None, "飞书 App ID 或 App Secret 未配置，请在飞书插件配置页中完成配置。"
 
-    cache_key = f"{TENANT_TOKEN_CACHE_PREFIX}{app_id}"
-    if not force_refresh:
+    cache_key = f"{TENANT_TOKEN_CACHE_PREFIX}{domain}:{app_id}"
+    if not force_refresh and credentials is None:
         cached = cache.get(cache_key)
         if cached:
             return str(cached), None
 
-    response = requests.post(
-        f"{FEISHU_BASE_URL}/auth/v3/tenant_access_token/internal",
-        json={"app_id": app_id, "app_secret": app_secret},
-        timeout=10,
-    )
-    data = response.json()
+    try:
+        response = requests.post(
+            f"{base_url}/auth/v3/tenant_access_token/internal",
+            json={"app_id": app_id, "app_secret": app_secret},
+            timeout=10,
+        )
+        data = response.json()
+    except Exception as exc:
+        return None, f"请求飞书认证接口异常：{exc}"
+
     if data.get("code") != 0:
-        return None, f"获取飞书 Token 失败: {data.get('msg') or response.text[:200]}"
+        return None, f"获取飞书 Token 失败：{data.get('msg') or response.text[:200]}"
 
     token = str(data.get("tenant_access_token") or "").strip()
     if not token:
         return None, "飞书返回空的 tenant_access_token。"
 
     expire = int(data.get("expire") or TENANT_TOKEN_TTL_SECONDS)
-    cache.set(cache_key, token, timeout=max(60, min(expire - 300, TENANT_TOKEN_TTL_SECONDS)))
+    if credentials is None:
+        cache.set(cache_key, token, timeout=max(60, min(expire - 300, TENANT_TOKEN_TTL_SECONDS)))
     return token, None
 
 
-def require_tenant_access_token() -> str:
-    token, error = get_tenant_access_token()
+def require_tenant_access_token(*, project=None, credentials: dict | None = None) -> str:
+    token, error = get_tenant_access_token(project=project, credentials=credentials)
     if error or not token:
         raise FeishuApiError(error or "无法获取飞书访问令牌。")
     return token
+
+
+def fetch_bot_info(credentials: dict) -> dict:
+    _, base_url = _resolve_credentials_and_base_url(credentials=credentials)
+    token = require_tenant_access_token(credentials=credentials)
+    response = requests.get(
+        f"{base_url}/bot/v3/info",
+        headers={"Authorization": f"Bearer {token}"},
+        timeout=10,
+    )
+    data = response.json()
+    if response.status_code != 200 or data.get("code") != 0:
+        raise FeishuApiError(
+            f"获取飞书机器人信息失败（请确认应用已启用机器人能力）：{data.get('msg') or response.text[:200]}"
+        )
+    bot = data.get("bot") if isinstance(data.get("bot"), dict) else {}
+    return {
+        "app_name": str(bot.get("app_name") or "").strip(),
+        "avatar_url": str(bot.get("avatar_url") or "").strip(),
+        "open_id": str(bot.get("open_id") or "").strip(),
+        "activate_status": bot.get("activate_status"),
+    }
 
 
 def build_markdown_card(
@@ -64,26 +124,39 @@ def build_markdown_card(
     image_key: str = "",
     alt_text: str = "",
     custom_width: int | None = None,
+    detail_url: str = "",
+    detail_button_text: str = "查看任务详情",
 ) -> dict:
-    elements = []
+    elements: list[dict] = []
     if content:
         elements.append({"tag": "markdown", "content": content})
     if image_key:
-        image_element = {
+        image_element: dict = {
             "tag": "img",
             "img_key": image_key,
-            "alt": {"tag": "plain_text", "content": alt_text or "二维码"},
+            "alt": {"tag": "plain_text", "content": alt_text or "图片"},
         }
         if custom_width is not None:
             image_element["custom_width"] = max(278, min(580, int(custom_width)))
         elements.append(image_element)
+    if detail_url:
+        elements.append({"tag": "hr"})
+        elements.append(
+            {
+                "tag": "button",
+                "text": {"tag": "plain_text", "content": detail_button_text},
+                "type": "default",
+                "behaviors": [{"type": "open_url", "default_url": detail_url}],
+            }
+        )
     return {
-        "config": {"wide_screen_mode": True},
+        "schema": "2.0",
+        "config": {"update_multi": True, "width_mode": "fill"},
         "header": {
             "title": {"tag": "plain_text", "content": title},
             "template": template or "blue",
         },
-        "elements": elements,
+        "body": {"elements": elements},
     }
 
 
@@ -93,9 +166,13 @@ def send_interactive_card(
     card: dict,
     uuid_key: str | None = None,
     access_token: str | None = None,
+    *,
+    project=None,
+    credentials: dict | None = None,
 ) -> dict:
-    token = access_token or require_tenant_access_token()
-    payload = {
+    resolved, base_url = _resolve_credentials_and_base_url(project=project, credentials=credentials)
+    token = access_token or require_tenant_access_token(credentials=resolved)
+    payload: dict = {
         "receive_id": receive_id,
         "msg_type": "interactive",
         "content": json.dumps(card, ensure_ascii=False),
@@ -104,7 +181,7 @@ def send_interactive_card(
         payload["uuid"] = uuid_key
 
     response = requests.post(
-        f"{FEISHU_BASE_URL}/im/v1/messages",
+        f"{base_url}/im/v1/messages",
         params={"receive_id_type": receive_id_type},
         headers={
             "Authorization": f"Bearer {token}",
@@ -116,15 +193,60 @@ def send_interactive_card(
     data = response.json()
     if response.status_code != 200 or data.get("code") != 0:
         raise FeishuApiError(
-            f"发送飞书消息失败（{receive_id_type}={receive_id}）: {data.get('msg') or response.text[:200]}"
+            f"发送飞书消息失败（{receive_id_type}={receive_id}）：{data.get('msg') or response.text[:200]}"
         )
     return data.get("data") if isinstance(data.get("data"), dict) else {}
 
 
-def update_card_message(message_id: str, card: dict, access_token: str | None = None) -> None:
-    token = access_token or require_tenant_access_token()
+def reply_interactive_card(
+    parent_message_id: str,
+    card: dict,
+    *,
+    reply_in_thread: bool = True,
+    uuid_key: str | None = None,
+    access_token: str | None = None,
+    project=None,
+    credentials: dict | None = None,
+) -> dict:
+    resolved, base_url = _resolve_credentials_and_base_url(project=project, credentials=credentials)
+    token = access_token or require_tenant_access_token(credentials=resolved)
+    payload: dict = {
+        "msg_type": "interactive",
+        "content": json.dumps(card, ensure_ascii=False),
+        "reply_in_thread": bool(reply_in_thread),
+    }
+    if uuid_key:
+        payload["uuid"] = uuid_key
+
+    response = requests.post(
+        f"{base_url}/im/v1/messages/{parent_message_id}/reply",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json; charset=utf-8",
+        },
+        json=payload,
+        timeout=10,
+    )
+    data = response.json()
+    if response.status_code != 200 or data.get("code") != 0:
+        raise FeishuApiError(
+            f"回复飞书消息失败（message_id={parent_message_id}）：{data.get('msg') or response.text[:200]}"
+        )
+    return data.get("data") if isinstance(data.get("data"), dict) else {}
+
+
+def update_card_message(
+    message_id: str,
+    card: dict,
+    access_token: str | None = None,
+    *,
+    project=None,
+    credentials: dict | None = None,
+) -> None:
+    resolved, base_url = _resolve_credentials_and_base_url(project=project, credentials=credentials)
+    token = access_token or require_tenant_access_token(credentials=resolved)
     response = requests.patch(
-        f"{FEISHU_BASE_URL}/im/v1/messages/{message_id}",
+        f"{base_url}/im/v1/messages/{message_id}",
         headers={
             "Authorization": f"Bearer {token}",
             "Content-Type": "application/json; charset=utf-8",
@@ -142,6 +264,420 @@ def update_card_message(message_id: str, card: dict, access_token: str | None = 
             message_id,
             data.get("msg") or response.text[:200],
         )
+
+
+def send_urgent_notification(
+    message_id: str,
+    open_ids: list[str],
+    urgent_type: str = URGENT_MODE_APP,
+    *,
+    access_token: str | None = None,
+    project=None,
+    credentials: dict | None = None,
+) -> dict:
+    cleaned_ids = [str(item or "").strip() for item in open_ids if str(item or "").strip()]
+    if not message_id or not cleaned_ids:
+        return {"skipped": True}
+    endpoint_map = {
+        URGENT_MODE_APP: "urgent_app",
+        URGENT_MODE_SMS: "urgent_sms",
+        URGENT_MODE_PHONE: "urgent_phone",
+    }
+    endpoint_action = endpoint_map.get(str(urgent_type or "").strip().lower())
+    if not endpoint_action:
+        return {"skipped": True}
+
+    resolved, base_url = _resolve_credentials_and_base_url(project=project, credentials=credentials)
+    token = access_token or require_tenant_access_token(credentials=resolved)
+    response = requests.patch(
+        f"{base_url}/im/v1/messages/{message_id}/{endpoint_action}",
+        params={"user_id_type": "open_id"},
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json; charset=utf-8",
+        },
+        json={"user_id_list": cleaned_ids},
+        timeout=10,
+    )
+    data = response.json()
+    if response.status_code != 200 or data.get("code") != 0:
+        raise FeishuApiError(
+            f"发送飞书加急提醒失败（{endpoint_action}，需开通 im:message.urgent 权限）："
+            f"{data.get('msg') or response.text[:200]}"
+        )
+    return data.get("data") if isinstance(data.get("data"), dict) else {}
+
+
+def send_custom_webhook_card(
+    webhook_url: str,
+    card: dict,
+    webhook_secret: str = "",
+) -> dict:
+    normalized_url = str(webhook_url or "").strip()
+    if not normalized_url:
+        raise FeishuApiError("飞书群机器人 Webhook 地址不能为空。")
+    payload: dict = {"msg_type": "interactive", "card": card}
+    secret = str(webhook_secret or "").strip()
+    if secret:
+        timestamp = str(int(time.time()))
+        string_to_sign = f"{timestamp}\n{secret}"
+        hmac_code = hmac.new(
+            string_to_sign.encode("utf-8"),
+            digestmod=hashlib.sha256,
+        ).digest()
+        payload["timestamp"] = timestamp
+        payload["sign"] = base64.b64encode(hmac_code).decode("utf-8")
+
+    response = requests.post(
+        normalized_url,
+        headers={"Content-Type": "application/json; charset=utf-8"},
+        json=payload,
+        timeout=10,
+    )
+    data = response.json()
+    code = data.get("code", data.get("StatusCode", 0))
+    if response.status_code != 200 or code != 0:
+        raise FeishuApiError(
+            f"发送飞书群机器人 Webhook 卡片失败：{data.get('msg') or data.get('StatusMessage') or response.text[:200]}"
+        )
+    return data
+
+
+def upload_feishu_image(
+    image_bytes: bytes,
+    filename: str = "image.png",
+    image_type: str = "message",
+    *,
+    access_token: str | None = None,
+    project=None,
+    credentials: dict | None = None,
+) -> str:
+    if not image_bytes:
+        raise FeishuApiError("上传的图片内容不能为空。")
+    resolved, base_url = _resolve_credentials_and_base_url(project=project, credentials=credentials)
+    token = access_token or require_tenant_access_token(credentials=resolved)
+    response = requests.post(
+        f"{base_url}/im/v1/images",
+        headers={"Authorization": f"Bearer {token}"},
+        data={"image_type": image_type},
+        files={"image": (filename, image_bytes)},
+        timeout=20,
+    )
+    data = response.json()
+    if response.status_code != 200 or data.get("code") != 0:
+        raise FeishuApiError(
+            f"上传飞书图片失败（需开通 im:resource 权限）：{data.get('msg') or response.text[:200]}"
+        )
+    image_key = str((data.get("data") or {}).get("image_key") or "").strip()
+    if not image_key:
+        raise FeishuApiError("飞书未返回 image_key。")
+    return image_key
+
+
+def _infer_feishu_file_type(filename: str, requested_type: str = "") -> str:
+    normalized = str(requested_type or "").strip().lower()
+    if normalized in VALID_FILE_TYPES:
+        return normalized
+    lowered = str(filename or "").strip().lower()
+    if lowered.endswith(".pdf"):
+        return "pdf"
+    if lowered.endswith((".doc", ".docx")):
+        return "doc"
+    if lowered.endswith((".xls", ".xlsx")):
+        return "xls"
+    if lowered.endswith((".ppt", ".pptx")):
+        return "ppt"
+    if lowered.endswith(".mp4"):
+        return "mp4"
+    if lowered.endswith(".opus"):
+        return "opus"
+    return "stream"
+
+
+def upload_feishu_file(
+    file_bytes: bytes,
+    filename: str,
+    file_type: str = "",
+    *,
+    access_token: str | None = None,
+    project=None,
+    credentials: dict | None = None,
+) -> str:
+    if not file_bytes:
+        raise FeishuApiError("上传的文件内容不能为空。")
+    if len(file_bytes) > MAX_FILE_UPLOAD_BYTES:
+        raise FeishuApiError("飞书 IM 文件上传大小不能超过 30 MB。")
+    resolved, base_url = _resolve_credentials_and_base_url(project=project, credentials=credentials)
+    token = access_token or require_tenant_access_token(credentials=resolved)
+    resolved_type = _infer_feishu_file_type(filename, file_type)
+    response = requests.post(
+        f"{base_url}/im/v1/files",
+        headers={"Authorization": f"Bearer {token}"},
+        data={"file_type": resolved_type, "file_name": filename},
+        files={"file": (filename, file_bytes)},
+        timeout=30,
+    )
+    data = response.json()
+    if response.status_code != 200 or data.get("code") != 0:
+        raise FeishuApiError(
+            f"上传飞书文件失败（需开通 im:resource 权限）：{data.get('msg') or response.text[:200]}"
+        )
+    file_key = str((data.get("data") or {}).get("file_key") or "").strip()
+    if not file_key:
+        raise FeishuApiError("飞书未返回 file_key。")
+    return file_key
+
+
+def send_file_message(
+    receive_id_type: str,
+    receive_id: str,
+    file_key: str,
+    *,
+    access_token: str | None = None,
+    project=None,
+    credentials: dict | None = None,
+) -> dict:
+    resolved, base_url = _resolve_credentials_and_base_url(project=project, credentials=credentials)
+    token = access_token or require_tenant_access_token(credentials=resolved)
+    response = requests.post(
+        f"{base_url}/im/v1/messages",
+        params={"receive_id_type": receive_id_type},
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json; charset=utf-8",
+        },
+        json={
+            "receive_id": receive_id,
+            "msg_type": "file",
+            "content": json.dumps({"file_key": file_key}, ensure_ascii=False),
+        },
+        timeout=10,
+    )
+    data = response.json()
+    if response.status_code != 200 or data.get("code") != 0:
+        raise FeishuApiError(
+            f"发送飞书文件消息失败：{data.get('msg') or response.text[:200]}"
+        )
+    return data.get("data") if isinstance(data.get("data"), dict) else {}
+
+
+def send_image_message(
+    receive_id_type: str,
+    receive_id: str,
+    image_key: str,
+    *,
+    access_token: str | None = None,
+    project=None,
+    credentials: dict | None = None,
+) -> dict:
+    resolved, base_url = _resolve_credentials_and_base_url(project=project, credentials=credentials)
+    token = access_token or require_tenant_access_token(credentials=resolved)
+    response = requests.post(
+        f"{base_url}/im/v1/messages",
+        params={"receive_id_type": receive_id_type},
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json; charset=utf-8",
+        },
+        json={
+            "receive_id": receive_id,
+            "msg_type": "image",
+            "content": json.dumps({"image_key": image_key}, ensure_ascii=False),
+        },
+        timeout=10,
+    )
+    data = response.json()
+    if response.status_code != 200 or data.get("code") != 0:
+        raise FeishuApiError(
+            f"发送飞书图片消息失败：{data.get('msg') or response.text[:200]}"
+        )
+    return data.get("data") if isinstance(data.get("data"), dict) else {}
+
+
+def invalidate_feishu_chats_cache(app_id: str = "", domain: str = DOMAIN_FEISHU) -> None:
+    if app_id:
+        cache.delete(f"{CHATS_CACHE_PREFIX}{domain}:{app_id}")
+        cache.delete(f"{CHATS_CACHE_PREFIX}feishu:{app_id}")
+        cache.delete(f"{CHATS_CACHE_PREFIX}lark:{app_id}")
+
+
+def fetch_visible_feishu_chats(
+    *,
+    project=None,
+    credentials: dict | None = None,
+    keyword: str = "",
+    force_refresh: bool = False,
+) -> dict:
+    resolved, base_url = _resolve_credentials_and_base_url(project=project, credentials=credentials)
+    app_id = str(resolved.get("app_id") or "").strip()
+    app_secret = str(resolved.get("app_secret") or "").strip()
+    domain = str(resolved.get("domain") or DOMAIN_FEISHU)
+    if not app_id or not app_secret:
+        return {
+            "configured": False,
+            "chats": [],
+            "error": "飞书 App ID 或 App Secret 未配置。",
+        }
+
+    cache_key = f"{CHATS_CACHE_PREFIX}{domain}:{app_id}"
+    all_chats = None if force_refresh else cache.get(cache_key)
+    if all_chats is None:
+        token, error = get_tenant_access_token(credentials=resolved)
+        if error or not token:
+            return {"configured": True, "chats": [], "error": error or "无法获取飞书令牌。"}
+
+        headers = {"Authorization": f"Bearer {token}"}
+        all_chats = []
+        seen_ids: set[str] = set()
+        page_token = None
+        while True:
+            params: dict = {"page_size": 100}
+            if page_token:
+                params["page_token"] = page_token
+            response = requests.get(
+                f"{base_url}/im/v1/chats",
+                headers=headers,
+                params=params,
+                timeout=10,
+            )
+            data = response.json()
+            if response.status_code != 200 or data.get("code") != 0:
+                code = str(data.get("code") or "")
+                hint = (
+                    "请在飞书开放平台开通 im:chat:readonly 权限并将机器人拉入目标群聊"
+                    if code == "99991672"
+                    else ""
+                )
+                return {
+                    "configured": True,
+                    "chats": [],
+                    "error": f"拉取飞书群聊列表失败：{data.get('msg') or response.text[:200]}",
+                    "hint": hint,
+                }
+            for item in (data.get("data") or {}).get("items") or []:
+                if not isinstance(item, dict):
+                    continue
+                chat_id = str(item.get("chat_id") or "").strip()
+                if not chat_id or chat_id in seen_ids:
+                    continue
+                seen_ids.add(chat_id)
+                all_chats.append(
+                    {
+                        "chat_id": chat_id,
+                        "name": str(item.get("name") or "").strip() or chat_id,
+                        "description": str(item.get("description") or "").strip(),
+                        "avatar": str(item.get("avatar") or "").strip(),
+                        "applink_url": build_chat_applink(chat_id, domain),
+                    }
+                )
+            if (data.get("data") or {}).get("has_more"):
+                page_token = (data.get("data") or {}).get("page_token")
+                if not page_token:
+                    break
+            else:
+                break
+        all_chats.sort(key=lambda item: item["name"].lower())
+        cache.set(cache_key, all_chats, timeout=CHATS_CACHE_TTL_SECONDS)
+
+    needle = str(keyword or "").strip().lower()
+    if needle:
+        filtered = [
+            chat
+            for chat in all_chats
+            if needle in chat["name"].lower()
+            or needle in chat["chat_id"].lower()
+            or needle in chat["description"].lower()
+        ]
+    else:
+        filtered = list(all_chats)
+
+    return {"configured": True, "chats": filtered}
+
+
+def resolve_open_ids_by_emails(
+    emails: list[str],
+    *,
+    project=None,
+    credentials: dict | None = None,
+) -> dict[str, str]:
+    normalized_emails = list(
+        dict.fromkeys(
+            str(email or "").strip().lower()
+            for email in emails
+            if str(email or "").strip() and "@" in str(email)
+        )
+    )
+    if not normalized_emails:
+        return {}
+
+    resolved, base_url = _resolve_credentials_and_base_url(project=project, credentials=credentials)
+    if not resolved.get("auto_match_email", True):
+        return {}
+    app_id = str(resolved.get("app_id") or "").strip()
+    app_secret = str(resolved.get("app_secret") or "").strip()
+    domain = str(resolved.get("domain") or DOMAIN_FEISHU)
+    if not app_id or not app_secret:
+        return {}
+
+    matched: dict[str, str] = {}
+    missing: list[str] = []
+    for email in normalized_emails:
+        cache_key = f"{EMAIL_MAP_CACHE_PREFIX}{domain}:{app_id}:{email}"
+        cached = cache.get(cache_key)
+        if cached is not None:
+            if cached:
+                matched[email] = str(cached)
+        else:
+            missing.append(email)
+
+    if not missing:
+        return matched
+
+    token, error = get_tenant_access_token(credentials=resolved)
+    if error or not token:
+        return matched
+
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Content-Type": "application/json; charset=utf-8",
+    }
+    for offset in range(0, len(missing), 50):
+        batch = missing[offset : offset + 50]
+        try:
+            response = requests.post(
+                f"{base_url}/contact/v3/users/batch_get_id",
+                params={"user_id_type": "open_id"},
+                headers=headers,
+                json={"emails": batch},
+                timeout=10,
+            )
+            data = response.json()
+        except Exception as exc:
+            logger.warning("按邮箱批量解析飞书 Open ID 失败: %s", exc)
+            break
+        if response.status_code != 200 or data.get("code") != 0:
+            logger.info(
+                "飞书 batch_get_id 未返回结果（可能未开通 contact:user.id:readonly）: %s",
+                data.get("msg") or response.text[:160],
+            )
+            break
+        found_in_batch: dict[str, str] = {}
+        for item in (data.get("data") or {}).get("user_list") or []:
+            email_value = str(item.get("email") or "").strip().lower()
+            user_id_value = str(item.get("user_id") or "").strip()
+            if email_value and user_id_value:
+                found_in_batch[email_value] = user_id_value
+        for email in batch:
+            open_id = found_in_batch.get(email, "")
+            cache.set(
+                f"{EMAIL_MAP_CACHE_PREFIX}{domain}:{app_id}:{email}",
+                open_id,
+                timeout=EMAIL_MAP_CACHE_TTL_SECONDS,
+            )
+            if open_id:
+                matched[email] = open_id
+
+    return matched
 
 
 def _normalize_users(items):
@@ -165,7 +701,7 @@ def _is_no_dept_authority(code, message):
     return any(keyword in text for keyword in keywords)
 
 
-def _fetch_users_by_department(headers, department_id, department_id_type=None):
+def _fetch_users_by_department(base_url, headers, department_id, department_id_type=None):
     all_users = []
     page_token = None
     while True:
@@ -180,7 +716,7 @@ def _fetch_users_by_department(headers, department_id, department_id_type=None):
         if page_token:
             params["page_token"] = page_token
         response = requests.get(
-            f"{FEISHU_BASE_URL}/contact/v3/users/find_by_department",
+            f"{base_url}/contact/v3/users/find_by_department",
             headers=headers,
             params=params,
             timeout=10,
@@ -199,9 +735,9 @@ def _fetch_users_by_department(headers, department_id, department_id_type=None):
     return all_users, None
 
 
-def _fetch_contact_scopes(headers):
+def _fetch_contact_scopes(base_url, headers):
     response = requests.get(
-        f"{FEISHU_BASE_URL}/contact/v3/scopes",
+        f"{base_url}/contact/v3/scopes",
         headers=headers,
         timeout=10,
     )
@@ -211,7 +747,7 @@ def _fetch_contact_scopes(headers):
     return data.get("data", {}) or {}, None
 
 
-def _fetch_visible_department_roots(headers):
+def _fetch_visible_department_roots(base_url, headers):
     page_token = None
     departments = []
     while True:
@@ -223,7 +759,7 @@ def _fetch_visible_department_roots(headers):
         if page_token:
             params["page_token"] = page_token
         response = requests.get(
-            f"{FEISHU_BASE_URL}/contact/v3/departments",
+            f"{base_url}/contact/v3/departments",
             headers=headers,
             params=params,
             timeout=10,
@@ -234,20 +770,20 @@ def _fetch_visible_department_roots(headers):
         for item in data.get("data", {}).get("items", []) or []:
             if not isinstance(item, dict):
                 continue
-            open_dep_id = str(item.get("open_department_id") or "").strip()
-            if not open_dep_id:
+            open_department_id = str(item.get("open_department_id") or "").strip()
+            if not open_department_id:
                 continue
-            parent_open_dep_id = str(item.get("open_parent_department_id") or "").strip()
-            if not parent_open_dep_id and isinstance(item.get("parent_department_ids"), list):
+            parent_open_department_id = str(item.get("open_parent_department_id") or "").strip()
+            if not parent_open_department_id and isinstance(item.get("parent_department_ids"), list):
                 for parent_id in item["parent_department_ids"]:
                     parent_str = str(parent_id).strip()
                     if parent_str.startswith("od-"):
-                        parent_open_dep_id = parent_str
+                        parent_open_department_id = parent_str
                         break
             departments.append(
                 {
-                    "open_department_id": open_dep_id,
-                    "open_parent_department_id": parent_open_dep_id,
+                    "open_department_id": open_department_id,
+                    "open_parent_department_id": parent_open_department_id,
                 }
             )
         if data.get("data", {}).get("has_more"):
@@ -321,65 +857,91 @@ def _extract_scope_users(scope_data):
     return _normalize_users(users)
 
 
-def fetch_visible_feishu_users() -> dict:
-    token, error = get_tenant_access_token()
+def fetch_visible_feishu_users(
+    *,
+    project=None,
+    credentials: dict | None = None,
+    force_refresh: bool = False,
+) -> dict:
+    resolved, base_url = _resolve_credentials_and_base_url(project=project, credentials=credentials)
+    app_id = str(resolved.get("app_id") or "").strip()
+    domain = str(resolved.get("domain") or DOMAIN_FEISHU)
+    cache_key = f"{USERS_CACHE_PREFIX}{domain}:{app_id}"
+    if app_id and not force_refresh:
+        cached = cache.get(cache_key)
+        if isinstance(cached, list):
+            return {"configured": True, "users": cached}
+
+    token, error = get_tenant_access_token(credentials=resolved)
     if error:
-        return {"users": [], "error": error}
+        return {"configured": bool(app_id), "users": [], "error": error}
 
     headers = {"Authorization": f"Bearer {token}"}
-    all_users, fetch_error = _fetch_users_by_department(headers, department_id="0")
+    all_users, fetch_error = _fetch_users_by_department(base_url, headers, department_id="0")
     if not fetch_error:
-        return {"users": _normalize_users(all_users)}
+        normalized = _normalize_users(all_users)
+        if app_id:
+            cache.set(cache_key, normalized, timeout=USERS_CACHE_TTL_SECONDS)
+        return {"configured": True, "users": normalized}
 
     code = fetch_error.get("code")
     message = fetch_error.get("msg", "未知错误")
     if str(code) == "99991672":
         return {
+            "configured": True,
             "users": [],
             "error": "飞书应用缺少通讯录权限",
-            "hint": "请在飞书开放平台开通 contact:contact.base:readonly 权限，并发布新版本",
+            "hint": "请在飞书开放平台开通 contact:contact.base:readonly 或 contact:user.id:readonly 权限，并发布新版本",
         }
 
     if _is_no_dept_authority(code, message):
-        scope_data, scope_error = _fetch_contact_scopes(headers)
+        scope_data, scope_error = _fetch_contact_scopes(base_url, headers)
         if scope_error:
             return {
+                "configured": True,
                 "users": [],
                 "error": "无法获取飞书通讯录授权范围",
                 "hint": f"请检查飞书应用可见范围与通讯录权限后重试（{scope_error.get('msg', '')}）",
             }
-        roots, roots_error = _fetch_visible_department_roots(headers)
-        root_seeds = [(dep_id, "open_department_id") for dep_id in roots] if not roots_error else []
+        roots, roots_error = _fetch_visible_department_roots(base_url, headers)
+        root_seeds = [(department_id, "open_department_id") for department_id in roots] if not roots_error else []
         scope_seeds = root_seeds or _list_scope_seed_departments(scope_data)
         if scope_seeds:
             merged_users = []
             fetch_errors = []
-            for dep_id, dep_type in scope_seeds:
+            for department_id, department_type in scope_seeds:
                 scoped_users, scoped_error = _fetch_users_by_department(
+                    base_url=base_url,
                     headers=headers,
-                    department_id=dep_id,
-                    department_id_type=dep_type,
+                    department_id=department_id,
+                    department_id_type=department_type,
                 )
                 if scoped_error:
-                    fetch_errors.append(f"{dep_type}:{dep_id}:{scoped_error.get('msg')}")
+                    fetch_errors.append(f"{department_type}:{department_id}:{scoped_error.get('msg')}")
                     continue
                 merged_users.extend(scoped_users or [])
             merged_users = _normalize_users(merged_users)
             if merged_users:
-                return {"users": merged_users}
+                if app_id:
+                    cache.set(cache_key, merged_users, timeout=USERS_CACHE_TTL_SECONDS)
+                return {"configured": True, "users": merged_users}
             if fetch_errors:
                 return {
+                    "configured": True,
                     "users": [],
                     "error": "飞书用户递归拉取失败",
                     "hint": f"seeds={len(scope_seeds)}; " + "; ".join(fetch_errors[:3]),
                 }
         users = _extract_scope_users(scope_data)
         if users:
-            return {"users": users}
+            if app_id:
+                cache.set(cache_key, users, timeout=USERS_CACHE_TTL_SECONDS)
+            return {"configured": True, "users": users}
         return {
+            "configured": True,
             "users": [],
             "error": "当前飞书应用可访问范围内没有可用用户",
             "hint": "请检查飞书应用可见范围是否包含目标部门/成员，并确认已发布新版本",
         }
 
-    return {"users": [], "error": message}
+    return {"configured": True, "users": [], "error": message}

@@ -3,7 +3,9 @@ import {
   normalizeParamDefaultValue,
   type ProjectMember,
 } from '@tasknexus/plugin-sdk'
-import type { FeishuBoundUser } from '@/service/feishu'
+import type { FeishuBoundUser, FeishuChatItem, FeishuDirectoryUser } from '@/service/feishu'
+
+const TEMPLATE_PATTERN = /\$\{[^}]+\}/
 
 export function parseFeishuOpenIds(rawValue: unknown): string[] {
   const source = Array.isArray(rawValue)
@@ -14,6 +16,28 @@ export function parseFeishuOpenIds(rawValue: unknown): string[] {
       })
   if (!Array.isArray(source)) return []
   return source.map((item) => String(item ?? '').trim()).filter(Boolean)
+}
+
+export function parseFeishuChatIds(rawValue: unknown): string[] {
+  if (Array.isArray(rawValue)) {
+    return rawValue.map((item) => String(item ?? '').trim()).filter(Boolean)
+  }
+  if (typeof rawValue === 'string') {
+    const trimmed = rawValue.trim()
+    if (!trimmed || TEMPLATE_PATTERN.test(trimmed)) return []
+    try {
+      const parsed = JSON.parse(trimmed)
+      if (Array.isArray(parsed)) {
+        return parsed.map((item) => String(item ?? '').trim()).filter(Boolean)
+      }
+    } catch {
+      return trimmed
+        .split(/[\n,]/)
+        .map((item) => item.trim())
+        .filter(Boolean)
+    }
+  }
+  return []
 }
 
 export function extractMemberFeishuIdentity(member: ProjectMember) {
@@ -66,4 +90,37 @@ export function buildFeishuOptionsFromBoundUsers(
     .map((user) => ({ user, openId: String(user.feishu_openid ?? '').trim() }))
     .filter(({ openId }) => Boolean(openId))
     .map(({ user, openId }) => ({ value: openId, label: buildFeishuUserLabel(user) }))
+}
+
+export function mergeFeishuUserOptions(
+  primaryOptions: Array<{ value: string; label: string }>,
+  boundUsers: FeishuBoundUser[] = [],
+  directoryUsers: FeishuDirectoryUser[] = [],
+): Array<{ value: string; label: string }> {
+  const seen = new Set<string>()
+  const merged: Array<{ value: string; label: string }> = []
+
+  const append = (value: string, label: string) => {
+    const cleaned = value.trim()
+    if (!cleaned || seen.has(cleaned)) return
+    seen.add(cleaned)
+    merged.push({ value: cleaned, label: label.trim() || cleaned })
+  }
+
+  primaryOptions.forEach((option) => append(option.value, option.label))
+  buildFeishuOptionsFromBoundUsers(boundUsers).forEach((option) => append(option.value, option.label))
+  directoryUsers.forEach((user) => append(user.open_id, user.name || user.open_id))
+
+  return merged.sort((left, right) => left.label.localeCompare(right.label, 'zh-Hans-CN'))
+}
+
+export function buildFeishuChatOptions(
+  chats: FeishuChatItem[],
+): Array<{ value: string; label: string; description?: string; icon?: string }> {
+  return chats.map((chat) => ({
+    value: chat.chat_id,
+    label: chat.name || chat.chat_id,
+    description: chat.description ? `${chat.chat_id} · ${chat.description}` : chat.chat_id,
+    icon: 'icon-[ri--group-line]',
+  }))
 }
