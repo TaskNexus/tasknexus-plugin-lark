@@ -1,3 +1,6 @@
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { render, waitFor } from '@testing-library/react'
+import { pluginsApi } from '@tasknexus/plugin-sdk'
 import {
   buildFeishuChatOptions,
   buildFeishuOptionsFromBoundUsers,
@@ -6,7 +9,9 @@ import {
   parseFeishuChatIds,
   parseFeishuOpenIds,
 } from '@/features/param-control/feishu-open-id-helpers'
+import { ProjectFeishuSettingsPanel } from '@/features/settings/project-feishu-settings'
 import feishuPlugin from '@/index'
+import { feishuApi } from '@/service/feishu'
 
 describe('tasknexus-plugin-lark frontend plugin', () => {
   it('exports complete plugin metadata and all v2.5.0 extension points', () => {
@@ -96,5 +101,51 @@ describe('tasknexus-plugin-lark frontend plugin', () => {
         icon: 'icon-[ri--group-line]',
       },
     ])
+  })
+
+  it('calls pluginsApi.getProjectConfig with (projectId, "feishu") order', async () => {
+    const getProjectConfigMock = vi.mocked(pluginsApi.getProjectConfig)
+    getProjectConfigMock.mockResolvedValue({
+      project_id: 42,
+      plugin_id: 'feishu',
+      config: {
+        override_credentials: false,
+        domain: 'feishu',
+        default_notify_enabled: false,
+        default_notify_open_ids: [],
+        default_notify_chat_ids: [],
+        default_urgent_mode: 'none',
+        thread_aggregation_enabled: true,
+        webhook_enabled: false,
+        webhook_url: '',
+      },
+      updated_at: null,
+    })
+    vi.spyOn(feishuApi, 'workerStatus').mockResolvedValue({
+      callback_mode: 'long_connection',
+      worker: {
+        connected: true,
+        status: 'connected',
+        connected_at: null,
+        last_heartbeat: null,
+        last_error: '',
+      },
+    })
+    vi.spyOn(feishuApi, 'boundUsers').mockResolvedValue([])
+    vi.spyOn(feishuApi, 'directoryUsers').mockResolvedValue({ configured: true, users: [] })
+    vi.spyOn(feishuApi, 'chats').mockResolvedValue({ configured: true, chats: [] })
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    render(
+      <QueryClientProvider client={queryClient}>
+        <ProjectFeishuSettingsPanel projectId="42" onDirtyChange={vi.fn()} />
+      </QueryClientProvider>,
+    )
+
+    await waitFor(() => {
+      expect(getProjectConfigMock).toHaveBeenCalledWith('42', 'feishu')
+    })
   })
 })

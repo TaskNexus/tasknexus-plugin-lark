@@ -80,8 +80,8 @@ export function ProjectFeishuSettingsPanel({
   const { t: tFeishu } = useTranslation('feishu')
   const queryClient = useQueryClient()
   const configQuery = useQuery({
-    queryKey: pluginKeys.projectConfig('feishu', projectId),
-    queryFn: () => pluginsApi.getProjectConfig<FeishuProjectConfig>('feishu', projectId),
+    queryKey: pluginKeys.projectConfig(projectId, 'feishu'),
+    queryFn: () => pluginsApi.getProjectConfig<FeishuProjectConfig>(projectId, 'feishu'),
   })
   const workerStatusQuery = useQuery({
     queryKey: feishuKeys.workerStatus(projectId),
@@ -163,7 +163,7 @@ export function ProjectFeishuSettingsPanel({
 
   const saveMutation = useMutation({
     mutationFn: () =>
-      pluginsApi.updateProjectConfig('feishu', projectId, {
+      pluginsApi.updateProjectConfig(projectId, 'feishu', {
         ...form,
         app_secret: appSecret.trim() || configQuery.data?.config?.app_secret || '',
         verification_token:
@@ -172,7 +172,7 @@ export function ProjectFeishuSettingsPanel({
         webhook_secret: webhookSecret.trim() || configQuery.data?.config?.webhook_secret || '',
       }),
     onSuccess: (response) => {
-      queryClient.setQueryData(pluginKeys.projectConfig('feishu', projectId), response)
+      queryClient.setQueryData(pluginKeys.projectConfig(projectId, 'feishu'), response)
       void queryClient.invalidateQueries({ queryKey: feishuKeys.all })
       setAppSecret('')
       setVerificationToken('')

@@ -31,8 +31,8 @@ export function useCurrentProjectId() {
 
 export const pluginKeys = {
   globalConfig: (pluginId: string) => ['platform-plugins', 'global-config', pluginId] as const,
-  projectConfig: (pluginId: string, projectId: number | string) =>
-    ['platform-plugins', 'project-config', pluginId, projectId] as const,
+  projectConfig: (projectId: number | string, pluginId: string) =>
+    ['platform-plugins', 'project-config', String(projectId), pluginId] as const,
 }
 
 export const pluginsApi = {
