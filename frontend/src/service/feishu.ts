@@ -1,5 +1,5 @@
 import { useQuery } from '@tanstack/react-query'
-import { http, listOf, type TokenPair } from '@tasknexus/plugin-sdk'
+import { http, listOf, type Paginated, type TokenPair } from '@tasknexus/plugin-sdk'
 
 export type FeishuGlobalConfig = {
   app_id: string
@@ -80,7 +80,7 @@ export const feishuApi = {
   unbind: () => http.post<{ message: string }>('/api/auth/feishu/unbind/').then((response) => response.data),
   boundUsers: () =>
     http
-      .get<FeishuBoundUser[] | { results?: FeishuBoundUser[] }>('/api/feishu/bound-users/')
+      .get<FeishuBoundUser[] | Paginated<FeishuBoundUser>>('/api/feishu/bound-users/')
       .then((response) => listOf(response.data)),
 }
 

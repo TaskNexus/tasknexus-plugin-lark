@@ -12,7 +12,7 @@ import './style.css'
 
 const feishuPlugin = definePlugin({
   id: 'feishu',
-  version: '1.0.3',
+  version: __TASKNEXUS_PLUGIN_VERSION__,
   publicRoutes: [
     {
       path: 'feishu-callback',

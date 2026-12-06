@@ -1,6 +1,6 @@
 {
   "name": "tasknexus-plugin-lark-frontend",
-  "version": "1.0.3",
+  "version": "1.1.0",
   "private": true,
   "type": "module",
   "scripts": {
@@ -18,6 +18,8 @@
     "zustand": "^5.0.8"
   },
   "devDependencies": {
+    "@tasknexus/plugin-sdk": "file:../../frontend/packages/plugin-sdk",
+    "@tasknexus/vite-plugin": "file:../../frontend/packages/vite-plugin",
     "@iconify-json/ri": "^1.2.6",
     "@iconify/tailwind4": "^1.1.0",
     "@tailwindcss/vite": "^4.1.18",

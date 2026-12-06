@@ -8,7 +8,7 @@ import feishuPlugin from '@/index'
 describe('tasknexus-plugin-lark frontend plugin', () => {
   it('exports complete plugin metadata and all v2.1.0 extension points', () => {
     expect(feishuPlugin.id).toBe('feishu')
-    expect(feishuPlugin.version).toBe('1.0.2')
+    expect(feishuPlugin.version).toBe(__TASKNEXUS_PLUGIN_VERSION__)
     expect(feishuPlugin.publicRoutes).toHaveLength(1)
     expect(feishuPlugin.publicRoutes?.[0].path).toBe('feishu-callback')
     expect(feishuPlugin.auth?.loginMode?.key).toBe('feishu-qrcode')

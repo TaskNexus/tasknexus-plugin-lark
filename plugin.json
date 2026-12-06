@@ -1,13 +1,13 @@
 {
   "id": "feishu",
   "name": "飞书集成",
-  "version": "1.0.3",
+  "version": "1.1.0",
   "description": "提供飞书扫码与 OAuth 登录、账号绑定、任务执行与人工介入卡片通知、飞书成员参数控件以及内置长连接卡片回调监听与 /feishu/ws 桥接。",
   "author": "TaskNexus",
   "homepage": "https://github.com/TaskNexus/tasknexus-plugin-lark",
   "icon": "icon-[ri--message-3-line]",
   "min_platform_version": "1.0.0",
-  "sdk_version": "^2.1.0",
+  "sdk_version": "^2.4.0",
   "backend": {
     "entry": "tasknexus_feishu.plugin:FeishuPlugin",
     "app_label": "feishu",

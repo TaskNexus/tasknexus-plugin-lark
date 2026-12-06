@@ -2,7 +2,7 @@ import json
 import logging
 import threading
 
-from tasks.notifications import (
+from plugin_system.sdk.tasks import (
     build_manual_intervention_payload,
     build_task_notification_payload,
 )

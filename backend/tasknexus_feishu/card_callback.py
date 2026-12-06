@@ -11,19 +11,9 @@ def _callback_bamboo_node(
     payload: dict,
 ) -> tuple[bool, str]:
     try:
-        from bamboo_engine import api as bamboo_api
-        from pipeline.eri.runtime import BambooDjangoRuntime
+        from plugin_system.sdk.tasks import callback_node
 
-        runtime = BambooDjangoRuntime()
-        result = bamboo_api.callback(
-            runtime=runtime,
-            node_id=node_id,
-            version=node_version,
-            data=payload,
-        )
-        if result.result:
-            return True, ""
-        return False, result.message or "流程节点回调返回失败"
+        return callback_node(node_id=node_id, version=node_version, data=payload)
     except Exception as exc:
         return False, str(exc)
 
