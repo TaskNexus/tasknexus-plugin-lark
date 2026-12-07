@@ -90,12 +90,25 @@ export type FeishuBoundUser = {
   first_name?: string | null
   feishu_name?: string | null
   feishu_openid?: string | null
+  avatar_url?: string
   source?: 'bound' | 'email'
 }
 
 export type FeishuDirectoryUser = {
   open_id: string
   name: string
+  avatar_url?: string
+}
+
+export type FeishuAvatarResponse = {
+  available: boolean
+  bound: boolean
+  configured: boolean
+  preview_url: string
+  avatar_url: string
+  feishu_name?: string
+  open_id?: string
+  reason?: string
 }
 
 export type FeishuDirectoryUsersResponse = {
@@ -215,6 +228,12 @@ export const feishuApi = {
       .then((response) => response.data),
   accounts: () =>
     http.get<FeishuAccountsResponse>('/api/auth/feishu/accounts/').then((response) => response.data),
+  avatar: (refresh = false) =>
+    http
+      .get<FeishuAvatarResponse>('/api/auth/feishu/avatar/', {
+        params: refresh ? { refresh: 1 } : undefined,
+      })
+      .then((response) => response.data),
   bind: (code: string, state?: string, projectId?: number | string | null) =>
     http
       .post<{ message: string; feishu_name: string; open_id: string; project_id?: number | null }>(

@@ -8,6 +8,7 @@ from plugin_system.base import (
     PluginParamControlType,
     PluginThirdPartyAccountProvider,
     PluginUrlMount,
+    PluginUserAvatarProvider,
     PluginWorkflowSpecDoc,
     ProjectPluginConfigHandler,
     TaskNexusPlugin,
@@ -25,7 +26,7 @@ from .config_schema import (
 class FeishuPlugin(TaskNexusPlugin):
     plugin_id = PLUGIN_ID
     name = "飞书集成"
-    version = "1.2.0"
+    version = "1.3.0"
     description = (
         "提供飞书/Lark 多域名与项目级凭证覆盖、扫码与 OAuth 令牌自动刷新、"
         "第三方账号环境变量注入、群聊与通讯录参数控件、Card 2.0 表单直批与话题加急通知、"
@@ -140,6 +141,19 @@ class FeishuPlugin(TaskNexusPlugin):
             )
         ]
 
+    def get_user_avatar_providers(self) -> list[PluginUserAvatarProvider]:
+        from .oauth import fetch_feishu_user_avatar, get_feishu_avatar_status
+
+        return [
+            PluginUserAvatarProvider(
+                key=PLUGIN_ID,
+                label_zh="飞书头像",
+                label_en="Feishu Avatar",
+                get_status=get_feishu_avatar_status,
+                fetch_avatar=fetch_feishu_user_avatar,
+            )
+        ]
+
     def get_services(self) -> dict:
         from .approval_v4 import (
             cancel_approval_instance,
@@ -159,7 +173,12 @@ class FeishuPlugin(TaskNexusPlugin):
             upload_feishu_file,
             upload_feishu_image,
         )
-        from .oauth import get_feishu_user_credentials, resolve_user_open_id
+        from .oauth import (
+            fetch_feishu_user_avatar,
+            get_feishu_avatar_status,
+            get_feishu_user_credentials,
+            resolve_user_open_id,
+        )
 
         def send_user_card(open_id: str, title: str, content: str, template: str = "blue", project=None, detail_url: str = ""):
             card = build_markdown_card(title=title, content=content, template=template, detail_url=detail_url)
@@ -187,6 +206,8 @@ class FeishuPlugin(TaskNexusPlugin):
             "feishu.oauth": {
                 "get_user_credentials": get_feishu_user_credentials,
                 "resolve_user_open_id": resolve_user_open_id,
+                "get_user_avatar_status": get_feishu_avatar_status,
+                "fetch_user_avatar": fetch_feishu_user_avatar,
             },
             "feishu.approval": {
                 "get_definition": get_approval_definition,

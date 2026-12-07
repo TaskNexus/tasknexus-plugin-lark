@@ -656,3 +656,101 @@ class FeishuViewsTests(APITestCase):
             self.assertEqual(diag_response.status_code, 200)
             self.assertTrue(diag_response.data["ok"])
             self.assertEqual(diag_response.data["bot"]["app_name"], "TaskNexus Bot")
+
+    def test_feishu_avatar_fetch_oauth_contact_fallback_and_endpoint(self):
+        from tasknexus_feishu.oauth import (
+            extract_oauth_avatar_url,
+            fetch_feishu_user_avatar,
+            get_feishu_avatar_status,
+        )
+        from tasknexus_feishu.plugin import FeishuPlugin
+
+        self.assertEqual(
+            extract_oauth_avatar_url(
+                {
+                    "avatar_thumb": "https://cdn.feishu.cn/thumb.png",
+                    "avatar_url": "https://cdn.feishu.cn/default.png",
+                    "avatar_middle": "https://cdn.feishu.cn/middle.png",
+                    "avatar_big": "https://cdn.feishu.cn/big.png",
+                }
+            ),
+            "https://cdn.feishu.cn/big.png",
+        )
+
+        providers = FeishuPlugin().get_user_avatar_providers()
+        self.assertEqual(len(providers), 1)
+        self.assertEqual(providers[0].key, "feishu")
+        self.assertEqual(providers[0].label_zh, "飞书头像")
+
+        unbound_status = get_feishu_avatar_status(self.owner)
+        self.assertFalse(unbound_status["available"])
+        self.assertFalse(unbound_status["bound"])
+        self.assertTrue(unbound_status["configured"])
+
+        identity = ExternalUserIdentity.objects.create(
+            user=self.owner,
+            provider="feishu",
+            scope="",
+            external_id="ou_avatar_owner",
+            display_name="头像用户",
+            avatar_url="https://cdn.feishu.cn/old.png",
+            extra={
+                "access_token_encrypted": encrypt_secret("user_access_token_1"),
+                "domain": "feishu",
+            },
+        )
+        bound_status = get_feishu_avatar_status(self.owner)
+        self.assertTrue(bound_status["available"])
+        self.assertTrue(bound_status["bound"])
+        self.assertEqual(bound_status["preview_url"], "https://cdn.feishu.cn/old.png")
+
+        with patch(
+            "tasknexus_feishu.oauth.FeishuOAuthService.get_user_info",
+            return_value={
+                "open_id": "ou_avatar_owner",
+                "name": "头像用户新",
+                "avatar_big": "https://cdn.feishu.cn/new-big.png",
+            },
+        ):
+            fetched = fetch_feishu_user_avatar(self.owner, refresh=True)
+            self.assertEqual(fetched["avatar_url"], "https://cdn.feishu.cn/new-big.png")
+
+        identity.refresh_from_db()
+        self.assertEqual(identity.avatar_url, "https://cdn.feishu.cn/new-big.png")
+        self.assertEqual(identity.display_name, "头像用户新")
+
+        with (
+            patch(
+                "tasknexus_feishu.oauth.FeishuOAuthService.get_user_info",
+                side_effect=RuntimeError("token expired"),
+            ),
+            patch(
+                "tasknexus_feishu.oauth.fetch_feishu_user_profile",
+                return_value={
+                    "open_id": "ou_avatar_owner",
+                    "union_id": "",
+                    "name": "通讯录姓名",
+                    "avatar_url": "https://cdn.feishu.cn/contact-640.png",
+                },
+            ),
+        ):
+            contact_fetched = fetch_feishu_user_avatar(self.owner, refresh=True)
+            self.assertEqual(contact_fetched["avatar_url"], "https://cdn.feishu.cn/contact-640.png")
+
+        self.client.force_authenticate(user=self.owner)
+        status_response = self.client.get("/api/auth/feishu/avatar/")
+        self.assertEqual(status_response.status_code, 200)
+        self.assertEqual(status_response.data["avatar_url"], "https://cdn.feishu.cn/contact-640.png")
+
+        with patch(
+            "tasknexus_feishu.views.fetch_feishu_user_avatar",
+            return_value={
+                "avatar_url": "https://cdn.feishu.cn/refreshed.png",
+                "feishu_name": "刷新姓名",
+                "open_id": "ou_avatar_owner",
+                "source": "feishu",
+            },
+        ):
+            refresh_response = self.client.get("/api/auth/feishu/avatar/?refresh=1")
+            self.assertEqual(refresh_response.status_code, 200)
+            self.assertEqual(refresh_response.data["avatar_url"], "https://cdn.feishu.cn/refreshed.png")

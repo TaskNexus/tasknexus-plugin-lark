@@ -59,8 +59,11 @@ from .oauth import (
     bind_feishu_account,
     consume_feishu_bind_state,
     create_feishu_bind_state,
+    extract_oauth_avatar_url,
+    fetch_feishu_user_avatar,
     find_or_create_feishu_user,
     get_accessible_project_for_user,
+    get_feishu_avatar_status,
     get_feishu_binding_status,
     list_user_feishu_bindings,
     resolve_user_open_id,
@@ -159,6 +162,7 @@ class FeishuBoundUsersView(APIView):
                     "first_name": identity.user.first_name,
                     "feishu_name": identity.display_name,
                     "feishu_openid": identity.external_id,
+                    "avatar_url": identity.avatar_url,
                     "source": "bound",
                 }
             )
@@ -504,7 +508,7 @@ class FeishuOAuthViewSet(viewsets.ViewSet):
             open_id = str(user_info.get("open_id") or "").strip()
             union_id = str(user_info.get("union_id") or "").strip()
             name = str(user_info.get("name") or "").strip()
-            avatar_url = str(user_info.get("avatar_url") or "").strip()
+            avatar_url = extract_oauth_avatar_url(user_info)
             if not open_id:
                 return Response({"detail": "获取飞书用户信息失败。"}, status=status.HTTP_400_BAD_REQUEST)
 
@@ -593,6 +597,32 @@ class FeishuOAuthViewSet(viewsets.ViewSet):
     @action(detail=False, methods=["get"], permission_classes=[permissions.IsAuthenticated])
     def accounts(self, request):
         return Response(list_user_feishu_bindings(request.user))
+
+    @action(detail=False, methods=["get"], url_path="avatar", permission_classes=[permissions.IsAuthenticated])
+    def avatar(self, request):
+        refresh = _parse_bool_flag(request.query_params.get("refresh"))
+        status_payload = get_feishu_avatar_status(request.user)
+        if not refresh:
+            return Response(
+                {
+                    **status_payload,
+                    "avatar_url": status_payload.get("preview_url", ""),
+                }
+            )
+        try:
+            fetched = fetch_feishu_user_avatar(request.user, refresh=True)
+        except FeishuOAuthError as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        return Response(
+            {
+                **status_payload,
+                "available": True,
+                "preview_url": fetched["avatar_url"],
+                "avatar_url": fetched["avatar_url"],
+                "feishu_name": fetched.get("feishu_name") or status_payload.get("feishu_name", ""),
+                "open_id": fetched.get("open_id") or status_payload.get("open_id", ""),
+            }
+        )
 
 
 def _dispatch_http_callback_or_event(body: dict, credentials: dict) -> dict:

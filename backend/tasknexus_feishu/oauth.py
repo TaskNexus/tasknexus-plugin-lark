@@ -24,7 +24,12 @@ from .config_schema import (
     resolve_effective_feishu_credentials,
     resolve_feishu_endpoints,
 )
-from .feishu_api import resolve_open_ids_by_emails
+from .feishu_api import (
+    FeishuApiError,
+    extract_feishu_avatar_url,
+    fetch_feishu_user_profile,
+    resolve_open_ids_by_emails,
+)
 
 logger = logging.getLogger("django")
 
@@ -259,6 +264,16 @@ def _build_token_extra(
     return next_extra
 
 
+def extract_oauth_avatar_url(user_info: dict) -> str:
+    if not isinstance(user_info, dict):
+        return ""
+    for key in ("avatar_big", "avatar_middle", "avatar_url", "avatar_thumb"):
+        value = str(user_info.get(key) or "").strip()
+        if value:
+            return value
+    return extract_feishu_avatar_url(user_info.get("avatar"))
+
+
 def find_or_create_feishu_user(
     open_id: str,
     union_id: str = "",
@@ -353,7 +368,7 @@ def bind_feishu_account(
     open_id = str(user_info.get("open_id") or "").strip()
     union_id = str(user_info.get("union_id") or "").strip()
     name = str(user_info.get("name") or "").strip()
-    avatar_url = str(user_info.get("avatar_url") or "").strip()
+    avatar_url = extract_oauth_avatar_url(user_info)
     if not open_id:
         raise FeishuOAuthError("获取飞书用户 open_id 失败。")
 
@@ -644,4 +659,149 @@ def list_user_feishu_bindings(user) -> dict:
     return {
         "global": global_binding,
         "projects": project_bindings,
+    }
+
+
+def _find_user_feishu_identity(user) -> tuple[ExternalUserIdentity | None, dict]:
+    global_credentials = get_feishu_runtime_credentials()
+    global_identity = (
+        ExternalUserIdentity.objects.filter(user=user, provider=PLUGIN_ID, scope="")
+        .exclude(external_id="")
+        .first()
+    )
+    if global_identity is not None:
+        return global_identity, global_credentials
+
+    scoped_identity = (
+        ExternalUserIdentity.objects.filter(user=user, provider=PLUGIN_ID)
+        .exclude(external_id="")
+        .order_by("id")
+        .first()
+    )
+    if scoped_identity is not None:
+        project_id = parse_project_id_from_scope(scoped_identity.scope)
+        credentials = (
+            resolve_effective_feishu_credentials(project_id)
+            if project_id is not None
+            else global_credentials
+        )
+        return scoped_identity, credentials
+
+    return None, global_credentials
+
+
+def get_feishu_avatar_status(user) -> dict:
+    identity, credentials = _find_user_feishu_identity(user)
+    configured = bool(credentials.get("app_id") and credentials.get("app_secret"))
+    if identity is not None:
+        return {
+            "available": True,
+            "bound": True,
+            "configured": configured or bool(identity.avatar_url),
+            "preview_url": str(identity.avatar_url or "").strip(),
+            "feishu_name": str(identity.display_name or "").strip(),
+            "open_id": str(identity.external_id or "").strip(),
+            "reason": "",
+        }
+
+    if not configured:
+        return {
+            "available": False,
+            "bound": False,
+            "configured": False,
+            "preview_url": "",
+            "feishu_name": "",
+            "open_id": "",
+            "reason": "飞书应用尚未配置",
+        }
+
+    open_id = resolve_user_open_id(user)
+    if open_id:
+        return {
+            "available": True,
+            "bound": False,
+            "configured": True,
+            "preview_url": "",
+            "feishu_name": "",
+            "open_id": open_id,
+            "reason": "",
+        }
+
+    return {
+        "available": False,
+        "bound": False,
+        "configured": True,
+        "preview_url": "",
+        "feishu_name": "",
+        "open_id": "",
+        "reason": "请先绑定飞书账号",
+    }
+
+
+def fetch_feishu_user_avatar(user, *, refresh: bool = True) -> dict:
+    identity, credentials = _find_user_feishu_identity(user)
+    project_id = parse_project_id_from_scope(identity.scope) if identity is not None else None
+    stored_avatar = str(identity.avatar_url or "").strip() if identity is not None else ""
+    avatar_url = ""
+    feishu_name = str(identity.display_name or "").strip() if identity is not None else ""
+    open_id = str(identity.external_id or "").strip() if identity is not None else ""
+
+    if not refresh and stored_avatar:
+        return {
+            "avatar_url": stored_avatar,
+            "feishu_name": feishu_name,
+            "open_id": open_id,
+            "source": "cached",
+        }
+
+    if identity is not None:
+        try:
+            token_info = get_feishu_user_credentials(user, project=project_id)
+            access_token = str(token_info.get("access_token") or "").strip()
+            if access_token:
+                user_info = FeishuOAuthService(credentials=credentials).get_user_info(access_token)
+                avatar_url = extract_oauth_avatar_url(user_info)
+                fetched_name = str(user_info.get("name") or "").strip()
+                if fetched_name:
+                    feishu_name = fetched_name
+        except Exception as exc:
+            logger.info("通过飞书 OAuth 刷新头像失败，尝试回退通讯录接口: %s", exc)
+
+    if not avatar_url:
+        target_open_id = open_id or resolve_user_open_id(user, project=project_id)
+        if target_open_id:
+            open_id = target_open_id
+            try:
+                profile = fetch_feishu_user_profile(target_open_id, credentials=credentials)
+                avatar_url = str(profile.get("avatar_url") or "").strip()
+                if profile.get("name"):
+                    feishu_name = str(profile["name"]).strip()
+            except FeishuApiError as exc:
+                logger.info("通过飞书通讯录获取头像失败: %s", exc)
+
+    if avatar_url and identity is not None:
+        update_fields = []
+        if identity.avatar_url != avatar_url:
+            identity.avatar_url = avatar_url
+            update_fields.append("avatar_url")
+        if feishu_name and identity.display_name != feishu_name:
+            identity.display_name = feishu_name
+            update_fields.append("display_name")
+        if update_fields:
+            update_fields.append("updated_at")
+            identity.save(update_fields=update_fields)
+
+    if not avatar_url and stored_avatar:
+        avatar_url = stored_avatar
+
+    if not avatar_url:
+        if identity is None and not open_id:
+            raise FeishuOAuthError("当前账号尚未绑定飞书账号，请先前往第三方账号页完成绑定。")
+        raise FeishuOAuthError("未能获取到飞书头像，请确认飞书账号已设置头像或重新授权绑定。")
+
+    return {
+        "avatar_url": avatar_url,
+        "feishu_name": feishu_name,
+        "open_id": open_id,
+        "source": "feishu",
     }

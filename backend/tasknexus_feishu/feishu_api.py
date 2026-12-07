@@ -680,6 +680,50 @@ def resolve_open_ids_by_emails(
     return matched
 
 
+def extract_feishu_avatar_url(avatar_data) -> str:
+    if isinstance(avatar_data, str):
+        return avatar_data.strip()
+    if isinstance(avatar_data, dict):
+        for key in ("avatar_640", "avatar_240", "avatar_origin", "avatar_72", "avatar_big", "avatar_middle", "avatar_url", "avatar_thumb"):
+            value = str(avatar_data.get(key) or "").strip()
+            if value:
+                return value
+    return ""
+
+
+def fetch_feishu_user_profile(
+    open_id: str,
+    *,
+    project=None,
+    credentials: dict | None = None,
+) -> dict:
+    normalized_open_id = str(open_id or "").strip()
+    if not normalized_open_id:
+        raise FeishuApiError("缺少飞书用户 open_id。")
+    resolved, base_url = _resolve_credentials_and_base_url(project=project, credentials=credentials)
+    token = require_tenant_access_token(credentials=resolved)
+    response = requests.get(
+        f"{base_url}/contact/v3/users/{normalized_open_id}",
+        params={"user_id_type": "open_id"},
+        headers={"Authorization": f"Bearer {token}"},
+        timeout=10,
+    )
+    data = response.json()
+    if response.status_code != 200 or data.get("code") != 0:
+        raise FeishuApiError(
+            f"获取飞书用户信息失败：{data.get('msg') or response.text[:200]}"
+        )
+    user_data = (data.get("data") or {}).get("user") or {}
+    if not isinstance(user_data, dict):
+        user_data = {}
+    return {
+        "open_id": str(user_data.get("open_id") or normalized_open_id).strip(),
+        "union_id": str(user_data.get("union_id") or "").strip(),
+        "name": str(user_data.get("name") or "").strip(),
+        "avatar_url": extract_feishu_avatar_url(user_data.get("avatar")),
+    }
+
+
 def _normalize_users(items):
     result = []
     seen = set()
@@ -691,7 +735,11 @@ def _normalize_users(items):
             continue
         seen.add(open_id)
         name = str(item.get("name") or "").strip() or open_id
-        result.append({"open_id": open_id, "name": name})
+        avatar_url = extract_feishu_avatar_url(item.get("avatar") or item.get("avatar_url"))
+        entry = {"open_id": open_id, "name": name}
+        if avatar_url:
+            entry["avatar_url"] = avatar_url
+        result.append(entry)
     return result
 
 
