@@ -1,7 +1,7 @@
 {
   "id": "feishu",
   "name": "飞书集成",
-  "version": "1.4.1",
+  "version": "1.4.2",
   "description": "提供飞书/Lark 多域名与项目级凭证覆盖、扫码与 OAuth 令牌自动刷新、第三方账号环境变量注入、群聊与通讯录参数控件、Card 2.0 表单直批与话题加急通知、链接预览与 ChatOps、文件推送、官方审批 V4、跨插件服务与 MCP 工具。",
   "author": "TaskNexus",
   "homepage": "https://github.com/TaskNexus/tasknexus-plugin-lark",
