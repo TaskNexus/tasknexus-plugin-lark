@@ -161,6 +161,10 @@ class FeishuPlugin(TaskNexusPlugin):
             get_approval_definition,
             get_approval_instance,
         )
+        from .docs_service import (
+            fetch_document_content,
+            list_wiki_children,
+        )
         from .feishu_api import (
             build_markdown_card,
             fetch_visible_feishu_chats,
@@ -214,6 +218,10 @@ class FeishuPlugin(TaskNexusPlugin):
                 "create_instance": create_approval_instance,
                 "get_instance": get_approval_instance,
                 "cancel_instance": cancel_approval_instance,
+            },
+            "feishu.docs": {
+                "fetch_document_content": fetch_document_content,
+                "list_wiki_children": list_wiki_children,
             },
         }
 
