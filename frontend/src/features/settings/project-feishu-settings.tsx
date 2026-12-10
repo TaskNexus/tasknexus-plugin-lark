@@ -593,7 +593,7 @@ export function ProjectFeishuSettingsPanel({
                     <div className="truncate text-text-primary system-sm-semibold">
                       {testResult.bot.app_name || 'Feishu Bot'}
                     </div>
-                    <div className="truncate text-text-tertiary code-xs-regular">
+                    <div className="truncate text-text-tertiary system-xs-regular">
                       {testResult.bot.open_id}
                     </div>
                   </div>

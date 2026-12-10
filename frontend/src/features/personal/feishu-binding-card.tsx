@@ -71,12 +71,12 @@ function BindingDetails({
           <div className="truncate text-text-primary system-md-semibold">
             {binding.feishu_name || binding.open_id}
           </div>
-          <div className="truncate text-text-tertiary code-xs-regular">{binding.open_id}</div>
+          <div className="truncate text-text-tertiary system-xs-regular">{binding.open_id}</div>
         </div>
       </div>
       <dl className="grid grid-cols-[120px_1fr] gap-x-4 gap-y-2 system-xs-regular">
         <dt className="text-text-tertiary">{t('personal.openId')}</dt>
-        <dd className="break-all text-text-secondary code-xs-regular">{binding.open_id || '-'}</dd>
+        <dd className="break-all text-text-secondary system-xs-regular">{binding.open_id || '-'}</dd>
         {binding.scope && (
           <>
             <dt className="text-text-tertiary">{t('personal.scope')}</dt>
