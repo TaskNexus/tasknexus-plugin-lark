@@ -754,3 +754,66 @@ class FeishuViewsTests(APITestCase):
             refresh_response = self.client.get("/api/auth/feishu/avatar/?refresh=1")
             self.assertEqual(refresh_response.status_code, 200)
             self.assertEqual(refresh_response.data["avatar_url"], "https://cdn.feishu.cn/refreshed.png")
+
+    def test_waiting_interaction_card_has_only_link_buttons_and_no_approval_callbacks(self):
+        import json
+        from types import SimpleNamespace
+        from .notifications import build_waiting_interaction_card
+        from .plugin import FeishuPlugin
+
+        card = build_waiting_interaction_card(
+            task_id=88,
+            task_name="性能报告 AI 分析",
+            workflow_name="自动化测试 - 性能报告 AI 自动分析",
+            node_title="AI 性能分析",
+            summary="发现 2 处主线程 GC 尖峰需要确认优化优先级",
+            chat_full_url="https://wf.devops.gem.io/ai/sessions/123",
+            detail_url="https://wf.devops.gem.io/tasks/88",
+        )
+        raw_card = json.dumps(card, ensure_ascii=False)
+        self.assertIn("打开多轮对话确认", raw_card)
+        self.assertIn("https://wf.devops.gem.io/ai/sessions/123", raw_card)
+        self.assertNotIn('"callback"', raw_card)
+        self.assertNotIn('"form"', raw_card)
+        self.assertNotIn("feishu_manual_approval_gate", raw_card)
+
+        delivered: list[dict] = []
+        fake_task = SimpleNamespace(
+            id=88,
+            name="性能报告 AI 分析",
+            workflow=SimpleNamespace(name="自动化测试 - 性能报告 AI 自动分析", project=None),
+            notify_enabled=False,
+            notify_user_ids=[],
+            notify_channels={"feishu": {"enabled": True, "targets": ["ou_test_1"]}},
+        )
+        with (
+            patch(
+                "tasknexus_feishu.notifications._collect_feishu_targets",
+                return_value={
+                    "open_ids": ["ou_test_1"],
+                    "chat_ids": [],
+                    "urgent_mode": "none",
+                    "thread_aggregation_enabled": True,
+                    "use_webhook": False,
+                    "webhook_url": "",
+                    "webhook_secret": "",
+                    "credentials": {"site_url": "https://wf.devops.gem.io"},
+                },
+            ),
+            patch(
+                "tasknexus_feishu.notifications._spawn_delivery",
+                side_effect=lambda **kwargs: delivered.append(kwargs),
+            ),
+        ):
+            FeishuPlugin().on_task_waiting_interaction(
+                fake_task,
+                "node-ai-1",
+                "AI 性能分析",
+                "请确认是否调整内存池上限",
+                "/ai/sessions/123",
+            )
+
+        self.assertEqual(len(delivered), 1)
+        delivered_json = json.dumps(delivered[0]["card"], ensure_ascii=False)
+        self.assertIn("https://wf.devops.gem.io/ai/sessions/123", delivered_json)
+        self.assertNotIn('"callback"', delivered_json)

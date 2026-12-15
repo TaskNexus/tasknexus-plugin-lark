@@ -267,3 +267,15 @@ class FeishuPlugin(TaskNexusPlugin):
         from .notifications import dispatch_waiting_approval_feishu_notification
 
         dispatch_waiting_approval_feishu_notification(task, backend_node_id, title, instructions)
+
+    def on_task_waiting_interaction(
+        self,
+        task,
+        backend_node_id: str,
+        title: str,
+        summary: str,
+        chat_url: str,
+    ) -> None:
+        from .notifications import dispatch_waiting_interaction_feishu_notification
+
+        dispatch_waiting_interaction_feishu_notification(task, backend_node_id, title, summary, chat_url)

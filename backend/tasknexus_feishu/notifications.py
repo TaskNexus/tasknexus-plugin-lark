@@ -566,3 +566,101 @@ def dispatch_waiting_approval_feishu_notification(
         targets=targets,
         should_urgent=True,
     )
+
+
+def build_waiting_interaction_card(
+    *,
+    task_id: int,
+    task_name: str,
+    workflow_name: str,
+    node_title: str,
+    summary: str,
+    chat_full_url: str = "",
+    detail_url: str = "",
+) -> dict:
+    title = f"🤖 待人工多轮对话确认：{node_title or 'AI Agent 节点'}"
+    lines = [
+        f"**工作流**：{workflow_name}",
+        f"**任务**：{task_name} (#{task_id})",
+        "**等待说明**：AI 节点已暂停等待确认，最多等待 5 分钟（超时将按节点策略自动处理）。",
+    ]
+    if summary:
+        lines.append(f"**AI 待决策摘要**：\n{summary}")
+    content = "\n".join(lines)
+
+    elements: list[dict] = [{"tag": "markdown", "content": content}]
+    buttons: list[dict] = []
+    if chat_full_url:
+        buttons.append(
+            {
+                "tag": "button",
+                "text": {"tag": "plain_text", "content": "打开多轮对话确认"},
+                "type": "primary",
+                "behaviors": [{"type": "open_url", "default_url": chat_full_url}],
+            }
+        )
+    if detail_url:
+        buttons.append(
+            {
+                "tag": "button",
+                "text": {"tag": "plain_text", "content": "查看任务详情"},
+                "type": "default",
+                "behaviors": [{"type": "open_url", "default_url": detail_url}],
+            }
+        )
+    if buttons:
+        elements.append({"tag": "hr"})
+        elements.extend(buttons)
+
+    return {
+        "schema": "2.0",
+        "config": {"update_multi": True, "width_mode": "fill"},
+        "header": {
+            "title": {"tag": "plain_text", "content": title},
+            "template": "orange",
+        },
+        "body": {"elements": elements},
+    }
+
+
+def dispatch_waiting_interaction_feishu_notification(
+    task,
+    backend_node_id: str,
+    title: str,
+    summary: str,
+    chat_url: str,
+) -> None:
+    targets = _collect_feishu_targets(task)
+    if not targets["open_ids"] and not targets["chat_ids"] and not (
+        targets["use_webhook"] and targets["webhook_url"]
+    ):
+        return
+    workflow_name = getattr(getattr(task, "workflow", None), "name", "") or "Unknown"
+    task_name = getattr(task, "name", "") or f"Task #{task.id}"
+    credentials = targets["credentials"]
+    site_url = resolve_effective_site_url(credentials)
+    detail_url = _task_detail_url(task.id, credentials)
+    raw_chat_url = str(chat_url or "").strip()
+    if raw_chat_url.startswith(("http://", "https://")):
+        chat_full_url = raw_chat_url
+    elif raw_chat_url and site_url:
+        chat_full_url = f"{site_url.rstrip('/')}/{raw_chat_url.lstrip('/')}"
+    else:
+        chat_full_url = ""
+
+    card = build_waiting_interaction_card(
+        task_id=task.id,
+        task_name=task_name,
+        workflow_name=workflow_name,
+        node_title=title,
+        summary=summary,
+        chat_full_url=chat_full_url,
+        detail_url=detail_url,
+    )
+    _spawn_delivery(
+        task_id=task.id,
+        card=card,
+        webhook_card=card,
+        targets=targets,
+        should_urgent=True,
+    )
