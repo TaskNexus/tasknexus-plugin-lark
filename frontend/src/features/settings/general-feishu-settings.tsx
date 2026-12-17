@@ -6,6 +6,7 @@ import {
   Avatar,
   Badge,
   Button,
+  copyToClipboard,
   errorMessage,
   Field,
   FieldGroup,
@@ -210,7 +211,7 @@ export function GeneralFeishuSettingsPanel({ onDirtyChange }: PluginGeneralSetti
 
   const copyText = async (value: string) => {
     try {
-      await navigator.clipboard.writeText(value)
+      await copyToClipboard(value)
       toast.success(t('copied'))
     } catch {
       toast.error('复制失败，请手动复制')
