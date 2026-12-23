@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { render, waitFor } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { pluginsApi } from '@tasknexus/plugin-sdk'
 import {
   buildFeishuChatOptions,
@@ -9,6 +9,7 @@ import {
   parseFeishuChatIds,
   parseFeishuOpenIds,
 } from '@/features/param-control/feishu-open-id-helpers'
+import { GeneralFeishuSettingsPanel } from '@/features/settings/general-feishu-settings'
 import { ProjectFeishuSettingsPanel } from '@/features/settings/project-feishu-settings'
 import feishuPlugin from '@/index'
 import { feishuApi } from '@/service/feishu'
@@ -103,7 +104,7 @@ describe('tasknexus-plugin-lark frontend plugin', () => {
     ])
   })
 
-  it('calls pluginsApi.getProjectConfig with (projectId, "feishu") order', async () => {
+  it('calls pluginsApi.getProjectConfig with (projectId, "feishu") order and skips workerStatus when override is off', async () => {
     const getProjectConfigMock = vi.mocked(pluginsApi.getProjectConfig)
     getProjectConfigMock.mockResolvedValue({
       project_id: 42,
@@ -121,7 +122,7 @@ describe('tasknexus-plugin-lark frontend plugin', () => {
       },
       updated_at: null,
     })
-    vi.spyOn(feishuApi, 'workerStatus').mockResolvedValue({
+    const workerStatusSpy = vi.spyOn(feishuApi, 'workerStatus').mockResolvedValue({
       callback_mode: 'long_connection',
       worker: {
         connected: true,
@@ -147,5 +148,112 @@ describe('tasknexus-plugin-lark frontend plugin', () => {
     await waitFor(() => {
       expect(getProjectConfigMock).toHaveBeenCalledWith('42', 'feishu')
     })
+    expect(workerStatusSpy).not.toHaveBeenCalled()
+  })
+
+  it('renders GeneralFeishuSettingsPanel capability badge and switches callback mode', async () => {
+    vi.mocked(pluginsApi.getGlobalConfig).mockResolvedValue({
+      plugin_id: 'feishu',
+      config: {
+        domain: 'feishu',
+        app_id: 'cli_123',
+        app_secret: 'sec***',
+        has_app_secret: true,
+        redirect_uri: 'https://tn.example.com/feishu-callback',
+        oauth_scopes: 'contact:user.base:readonly offline_access',
+        site_url: 'https://tn.example.com',
+        login_enabled: true,
+        callback_mode: 'long_connection',
+        auto_match_email: true,
+        url_preview_enabled: false,
+        chatops_enabled: true,
+        verification_token: 'vt***',
+        has_verification_token: true,
+        encrypt_key: 'ek***',
+        has_encrypt_key: true,
+      },
+      updated_at: null,
+    })
+    vi.spyOn(feishuApi, 'workerStatus').mockResolvedValue({
+      callback_mode: 'long_connection',
+      worker: {
+        connected: true,
+        status: 'connected',
+        connected_at: null,
+        last_heartbeat: '2026-01-01T00:00:00Z',
+        last_error: '',
+      },
+    })
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    render(
+      <QueryClientProvider client={queryClient}>
+        <GeneralFeishuSettingsPanel onDirtyChange={vi.fn()} />
+      </QueryClientProvider>,
+    )
+
+    expect(await screen.findByText('3 / 4')).toBeTruthy()
+    fireEvent.click(screen.getByRole('radio', { name: 'modeHttpShort' }))
+    expect(screen.getByDisplayValue('https://tn.example.com/api/feishu/card-callback/')).toBeTruthy()
+    expect(screen.getByText('已配置 · vt***')).toBeTruthy()
+    expect(screen.getByText('已配置 · ek***')).toBeTruthy()
+  })
+
+  it('enables workerStatus and renders masked HTTP secrets when override_credentials is enabled', async () => {
+    vi.mocked(pluginsApi.getProjectConfig).mockResolvedValue({
+      project_id: 42,
+      plugin_id: 'feishu',
+      config: {
+        override_credentials: true,
+        domain: 'feishu',
+        app_id: 'cli_proj',
+        app_secret: 'psec***',
+        has_app_secret: true,
+        callback_mode: 'long_connection',
+        verification_token: 'pvt***',
+        has_verification_token: true,
+        encrypt_key: 'pek***',
+        has_encrypt_key: true,
+        default_notify_enabled: false,
+        default_notify_open_ids: [],
+        default_notify_chat_ids: [],
+        default_urgent_mode: 'none',
+        thread_aggregation_enabled: true,
+        webhook_enabled: false,
+        webhook_url: '',
+      },
+      updated_at: null,
+    })
+    const workerStatusSpy = vi.spyOn(feishuApi, 'workerStatus').mockResolvedValue({
+      callback_mode: 'long_connection',
+      worker: {
+        connected: true,
+        status: 'connected',
+        connected_at: null,
+        last_heartbeat: null,
+        last_error: '',
+      },
+    })
+    vi.spyOn(feishuApi, 'boundUsers').mockResolvedValue([])
+    vi.spyOn(feishuApi, 'directoryUsers').mockResolvedValue({ configured: true, users: [] })
+    vi.spyOn(feishuApi, 'chats').mockResolvedValue({ configured: true, chats: [] })
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    render(
+      <QueryClientProvider client={queryClient}>
+        <ProjectFeishuSettingsPanel projectId="42" onDirtyChange={vi.fn()} />
+      </QueryClientProvider>,
+    )
+
+    await waitFor(() => {
+      expect(workerStatusSpy).toHaveBeenCalledWith('42')
+    })
+    fireEvent.click(screen.getByRole('radio', { name: 'modeHttpShort' }))
+    expect(screen.getByText('已配置 · pvt***')).toBeTruthy()
+    expect(screen.getByText('已配置 · pek***')).toBeTruthy()
   })
 })

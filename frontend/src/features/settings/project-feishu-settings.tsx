@@ -2,22 +2,24 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import {
-  Alert,
   Avatar,
   Badge,
   Button,
+  ConnectionTestBar,
   copyToClipboard,
   errorMessage,
   Field,
-  FieldGroup,
   formatDateTime,
   Input,
-  Loading,
-  Panel,
   pluginKeys,
   pluginsApi,
+  SaveBar,
+  SecretField,
+  SegmentedControl,
   Select,
-  Switch,
+  SettingsQueryGuard,
+  SettingsSection,
+  SettingSwitch,
   toast,
   type PluginProjectSettingsSectionProps,
 } from '@tasknexus/plugin-sdk'
@@ -84,11 +86,6 @@ export function ProjectFeishuSettingsPanel({
     queryKey: pluginKeys.projectConfig(projectId, 'feishu'),
     queryFn: () => pluginsApi.getProjectConfig<FeishuProjectConfig>(projectId, 'feishu'),
   })
-  const workerStatusQuery = useQuery({
-    queryKey: feishuKeys.workerStatus(projectId),
-    queryFn: () => feishuApi.workerStatus(projectId),
-    refetchInterval: 15_000,
-  })
 
   const [form, setForm] = useState<EditableProjectForm>({
     override_credentials: false,
@@ -112,10 +109,22 @@ export function ProjectFeishuSettingsPanel({
   const [webhookSecret, setWebhookSecret] = useState('')
   const [initialized, setInitialized] = useState(false)
   const [testResult, setTestResult] = useState<FeishuTestConnectionResponse | null>(null)
+  const [webhookTestResult, setWebhookTestResult] = useState<{
+    ok: boolean
+    message: string
+  } | null>(null)
+
+  const workerStatusQuery = useQuery({
+    queryKey: feishuKeys.workerStatus(projectId),
+    queryFn: () => feishuApi.workerStatus(projectId),
+    enabled: form.override_credentials && form.callback_mode === 'long_connection',
+    refetchInterval: 15_000,
+  })
 
   useEffect(() => {
     setInitialized(false)
     setTestResult(null)
+    setWebhookTestResult(null)
   }, [projectId])
 
   useEffect(() => {
@@ -183,7 +192,7 @@ export function ProjectFeishuSettingsPanel({
       toast.success(t('saved'))
     },
     onError: (error) => {
-      toast.error(errorMessage(error, '保存项目飞书配置失败'))
+      toast.error(errorMessage(error, t('projectSaveFailed')))
     },
   })
 
@@ -200,8 +209,9 @@ export function ProjectFeishuSettingsPanel({
       toast.success(t('testPassed'))
     },
     onError: (error) => {
-      setTestResult({ ok: false, detail: errorMessage(error, '连通性测试失败') })
-      toast.error(errorMessage(error, '连通性测试失败'))
+      const detail = errorMessage(error, t('testFailed'))
+      setTestResult({ ok: false, detail })
+      toast.error(detail)
     },
   })
 
@@ -214,24 +224,16 @@ export function ProjectFeishuSettingsPanel({
         webhook_secret: webhookSecret.trim() || undefined,
       }),
     onSuccess: (result) => {
-      toast.success(result.message || 'Webhook 测试卡片发送成功')
+      const message = result.message || t('webhookTestSent')
+      setWebhookTestResult({ ok: true, message })
+      toast.success(message)
     },
     onError: (error) => {
-      toast.error(errorMessage(error, '发送 Webhook 测试卡片失败'))
+      const message = errorMessage(error, t('webhookTestFailed'))
+      setWebhookTestResult({ ok: false, message })
+      toast.error(message)
     },
   })
-
-  if (configQuery.isPending) {
-    return <Loading className="py-12" />
-  }
-
-  if (configQuery.isError) {
-    return (
-      <Alert tone="error" title="加载项目飞书配置失败">
-        {errorMessage(configQuery.error)}
-      </Alert>
-    )
-  }
 
   const saved = configQuery.data?.config
   const worker = workerStatusQuery.data?.worker
@@ -255,66 +257,100 @@ export function ProjectFeishuSettingsPanel({
       await copyToClipboard(value)
       toast.success(t('copied'))
     } catch {
-      toast.error('复制失败，请手动复制')
+      toast.error(t('copyFailed'))
     }
   }
 
+  const handleReset = () => {
+    setForm(baseline)
+    setAppSecret('')
+    setVerificationToken('')
+    setEncryptKey('')
+    setWebhookSecret('')
+    setTestResult(null)
+    setWebhookTestResult(null)
+  }
+
+  const connectionStatus = testResult
+    ? testResult.ok
+      ? 'success'
+      : 'error'
+    : 'idle'
+
+  const connectionLeading =
+    testResult?.ok && testResult.bot ? (
+      testResult.bot.avatar_url ? (
+        <img
+          src={testResult.bot.avatar_url}
+          alt=""
+          className="size-8 shrink-0 rounded-full object-cover"
+        />
+      ) : (
+        <Avatar name={testResult.bot.app_name || 'Bot'} size={32} />
+      )
+    ) : undefined
+
   return (
-    <div className="flex flex-col gap-6 pb-8">
-      <Panel className="p-5">
-        <FieldGroup title={t('projectDefaultsTitle')} description={t('projectDefaultsDescription')}>
-          <div className="flex items-center justify-between gap-4">
-            <div className="flex min-w-0 flex-col gap-0.5">
-              <span className="text-text-primary system-sm-medium">
-                {t('defaultNotifyEnabled')}
-              </span>
-              <span className="text-text-tertiary system-xs-regular">
-                {t('defaultNotifyEnabledHint')}
-              </span>
-            </div>
-            <Switch
-              checked={form.default_notify_enabled}
-              onChange={(checked: boolean) =>
-                setForm((current) => ({ ...current, default_notify_enabled: checked }))
-              }
-            />
+    <SettingsQueryGuard
+      isLoading={configQuery.isPending}
+      isError={configQuery.isError}
+      error={configQuery.error}
+      errorTitle={t('projectLoadFailed')}
+      onRetry={() => void configQuery.refetch()}
+    >
+      <div className="flex flex-col gap-5">
+        <SettingsSection
+          icon="icon-[ri--notification-3-line]"
+          iconTone="accent"
+          title={t('projectDefaultsTitle')}
+          description={t('projectDefaultsDescription')}
+        >
+          <SettingSwitch
+            title={t('defaultNotifyEnabled')}
+            description={t('defaultNotifyEnabledHint')}
+            checked={form.default_notify_enabled}
+            onChange={(checked: boolean) =>
+              setForm((current) => ({ ...current, default_notify_enabled: checked }))
+            }
+          />
+
+          <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+            <Field label={t('defaultNotifyMembers')}>
+              <FeishuOpenIdInput
+                projectId={projectId}
+                value={form.default_notify_open_ids}
+                onChange={(next: unknown) =>
+                  setForm((current) => ({
+                    ...current,
+                    default_notify_open_ids: Array.isArray(next)
+                      ? next.map((item) => String(item).trim()).filter(Boolean)
+                      : String(next ?? '')
+                          .split(',')
+                          .map((item) => item.trim())
+                          .filter(Boolean),
+                  }))
+                }
+              />
+            </Field>
+
+            <Field label={t('defaultNotifyChats')}>
+              <FeishuChatIdsInput
+                projectId={projectId}
+                value={form.default_notify_chat_ids}
+                onChange={(next: unknown) =>
+                  setForm((current) => ({
+                    ...current,
+                    default_notify_chat_ids: Array.isArray(next)
+                      ? next.map((item) => String(item).trim()).filter(Boolean)
+                      : String(next ?? '')
+                          .split(',')
+                          .map((item) => item.trim())
+                          .filter(Boolean),
+                  }))
+                }
+              />
+            </Field>
           </div>
-
-          <Field label={t('defaultNotifyMembers')}>
-            <FeishuOpenIdInput
-              projectId={projectId}
-              value={form.default_notify_open_ids}
-              onChange={(next: unknown) =>
-                setForm((current) => ({
-                  ...current,
-                  default_notify_open_ids: Array.isArray(next)
-                    ? next.map((item) => String(item).trim()).filter(Boolean)
-                    : String(next ?? '')
-                        .split(',')
-                        .map((item) => item.trim())
-                        .filter(Boolean),
-                }))
-              }
-            />
-          </Field>
-
-          <Field label={t('defaultNotifyChats')}>
-            <FeishuChatIdsInput
-              projectId={projectId}
-              value={form.default_notify_chat_ids}
-              onChange={(next: unknown) =>
-                setForm((current) => ({
-                  ...current,
-                  default_notify_chat_ids: Array.isArray(next)
-                    ? next.map((item) => String(item).trim()).filter(Boolean)
-                    : String(next ?? '')
-                        .split(',')
-                        .map((item) => item.trim())
-                        .filter(Boolean),
-                }))
-              }
-            />
-          </Field>
 
           <Field label={t('defaultUrgentMode')}>
             <Select
@@ -335,290 +371,264 @@ export function ProjectFeishuSettingsPanel({
             />
           </Field>
 
-          <div className="flex items-center justify-between gap-4 border-t border-divider-subtle pt-3">
-            <div className="flex min-w-0 flex-col gap-0.5">
-              <span className="text-text-primary system-sm-medium">{t('threadAggregation')}</span>
-              <span className="text-text-tertiary system-xs-regular">
-                {t('threadAggregationHint')}
-              </span>
-            </div>
-            <Switch
-              checked={form.thread_aggregation_enabled}
-              onChange={(checked: boolean) =>
-                setForm((current) => ({ ...current, thread_aggregation_enabled: checked }))
-              }
-            />
-          </div>
-        </FieldGroup>
-      </Panel>
+          <SettingSwitch
+            title={t('threadAggregation')}
+            description={t('threadAggregationHint')}
+            checked={form.thread_aggregation_enabled}
+            onChange={(checked: boolean) =>
+              setForm((current) => ({ ...current, thread_aggregation_enabled: checked }))
+            }
+          />
+        </SettingsSection>
 
-      <Panel className="p-5">
-        <FieldGroup title={t('webhookTitle')} description={t('webhookDescription')}>
-          <div className="flex items-center justify-between gap-4">
-            <div className="flex min-w-0 flex-col gap-0.5">
-              <span className="text-text-primary system-sm-medium">{t('webhookEnabled')}</span>
-              <span className="text-text-tertiary system-xs-regular">
-                {t('webhookEnabledHint')}
-              </span>
-            </div>
-            <Switch
-              checked={form.webhook_enabled}
-              onChange={(checked: boolean) =>
-                setForm((current) => ({ ...current, webhook_enabled: checked }))
-              }
-            />
-          </div>
+        <SettingsSection
+          icon="icon-[ri--robot-2-line]"
+          iconTone="neutral"
+          title={t('webhookTitle')}
+          description={t('webhookDescription')}
+        >
+          <SettingSwitch
+            title={t('webhookEnabled')}
+            description={t('webhookEnabledHint')}
+            checked={form.webhook_enabled}
+            onChange={(checked: boolean) =>
+              setForm((current) => ({ ...current, webhook_enabled: checked }))
+            }
+          />
 
           {form.webhook_enabled && (
             <>
-              <Field label={t('webhookUrlLabel')}>
-                <Input
-                  value={form.webhook_url}
-                  placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..."
-                  onChange={(event: React.ChangeEvent<HTMLInputElement>) =>
-                    setForm((current) => ({ ...current, webhook_url: event.target.value }))
-                  }
-                />
-              </Field>
-              <Field
-                label={t('webhookSecretLabel')}
-                hint={
-                  saved?.webhook_secret
-                    ? `当前已保存密钥：${saved.webhook_secret}（留空保持不变）`
-                    : undefined
-                }
-              >
-                <Input
-                  type="password"
+              <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+                <Field label={t('webhookUrlLabel')}>
+                  <Input
+                    value={form.webhook_url}
+                    placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..."
+                    onChange={(event: React.ChangeEvent<HTMLInputElement>) => {
+                      setWebhookTestResult(null)
+                      setForm((current) => ({ ...current, webhook_url: event.target.value }))
+                    }}
+                  />
+                </Field>
+                <SecretField
+                  label={t('webhookSecretLabel')}
                   value={webhookSecret}
-                  placeholder={saved?.webhook_secret || '可选：自定义群机器人加签密钥'}
-                  onChange={(event: React.ChangeEvent<HTMLInputElement>) =>
-                    setWebhookSecret(event.target.value)
-                  }
+                  masked={saved?.webhook_secret ?? ''}
+                  configured={saved?.has_webhook_secret}
+                  placeholder={saved?.webhook_secret ? undefined : t('webhookSecretPlaceholder')}
+                  onChange={(value: string) => {
+                    setWebhookTestResult(null)
+                    setWebhookSecret(value)
+                  }}
                 />
-              </Field>
-              <div>
-                <Button
-                  variant="secondary"
-                  disabled={!form.webhook_url.trim()}
-                  loading={testWebhookMutation.isPending}
-                  onClick={() => testWebhookMutation.mutate()}
-                >
-                  <span className="icon-[ri--send-plane-line] size-4" />
-                  {t('testWebhook')}
-                </Button>
               </div>
+
+              <ConnectionTestBar
+                status={
+                  webhookTestResult ? (webhookTestResult.ok ? 'success' : 'error') : 'idle'
+                }
+                title={
+                  webhookTestResult
+                    ? webhookTestResult.ok
+                      ? t('webhookTestSent')
+                      : t('webhookTestFailed')
+                    : t('webhookTestTitle')
+                }
+                description={
+                  webhookTestResult ? webhookTestResult.message : t('webhookTestDescription')
+                }
+                actionLabel={t('testWebhook')}
+                loading={testWebhookMutation.isPending}
+                disabled={!form.webhook_url.trim()}
+                onTest={() => testWebhookMutation.mutate()}
+              />
             </>
           )}
-        </FieldGroup>
-      </Panel>
+        </SettingsSection>
 
-      <Panel className="p-5">
-        <FieldGroup title={t('overrideTitle')} description={t('overrideDescription')}>
-          <div className="flex items-center justify-between gap-4">
-            <div className="flex min-w-0 flex-col gap-0.5">
-              <span className="text-text-primary system-sm-medium">{t('overrideEnabled')}</span>
-              <span className="text-text-tertiary system-xs-regular">
-                {t('overrideEnabledHint')}
-              </span>
-            </div>
-            <Switch
-              checked={form.override_credentials}
-              onChange={(checked: boolean) =>
-                setForm((current) => ({ ...current, override_credentials: checked }))
-              }
-            />
-          </div>
+        <SettingsSection
+          icon="icon-[ri--key-2-line]"
+          iconTone="orange"
+          title={t('overrideTitle')}
+          description={t('overrideDescription')}
+          actions={
+            form.override_credentials ? (
+              <SegmentedControl
+                size="small"
+                value={form.domain}
+                options={[
+                  { value: 'feishu', label: t('domainFeishuShort') },
+                  { value: 'lark', label: t('domainLarkShort') },
+                ]}
+                onChange={(value: FeishuDomain) =>
+                  setForm((current) => ({ ...current, domain: value }))
+                }
+              />
+            ) : undefined
+          }
+        >
+          <SettingSwitch
+            title={t('overrideEnabled')}
+            description={t('overrideEnabledHint')}
+            checked={form.override_credentials}
+            onChange={(checked: boolean) =>
+              setForm((current) => ({ ...current, override_credentials: checked }))
+            }
+          />
 
           {form.override_credentials && (
             <>
-              <Field label={t('domainLabel')}>
-                <Select
-                  value={form.domain}
-                  options={[
-                    { value: 'feishu', label: t('domainFeishu') },
-                    { value: 'lark', label: t('domainLark') },
-                  ]}
-                  onChange={(value: string) =>
-                    setForm((current) => ({
-                      ...current,
-                      domain: value === 'lark' ? 'lark' : 'feishu',
-                    }))
-                  }
-                />
-              </Field>
-              <Field label="App ID">
-                <Input
-                  value={form.app_id}
-                  placeholder="cli_xxxxxxxxx"
-                  onChange={(event: React.ChangeEvent<HTMLInputElement>) =>
-                    setForm((current) => ({ ...current, app_id: event.target.value }))
-                  }
-                />
-              </Field>
-              <Field
-                label="App Secret"
-                hint={
-                  saved?.app_secret
-                    ? `当前已保存密钥：${saved.app_secret}（留空保持不变）`
-                    : undefined
-                }
-              >
-                <Input
-                  type="password"
+              <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+                <Field label="App ID">
+                  <Input
+                    value={form.app_id}
+                    placeholder="cli_xxxxxxxxx"
+                    onChange={(event: React.ChangeEvent<HTMLInputElement>) =>
+                      setForm((current) => ({ ...current, app_id: event.target.value }))
+                    }
+                  />
+                </Field>
+                <SecretField
+                  label="App Secret"
                   value={appSecret}
-                  placeholder={saved?.app_secret || '输入项目专属飞书应用 App Secret'}
-                  onChange={(event: React.ChangeEvent<HTMLInputElement>) =>
-                    setAppSecret(event.target.value)
-                  }
+                  masked={saved?.app_secret ?? ''}
+                  configured={saved?.has_app_secret}
+                  placeholder={saved?.app_secret ? undefined : t('projectAppSecretPlaceholder')}
+                  onChange={setAppSecret}
                 />
-              </Field>
-              <Field label="Redirect URI" hint={t('redirectUriHint')}>
-                <Input
-                  value={form.redirect_uri}
-                  placeholder="留空则沿用平台默认 Redirect URI"
-                  onChange={(event: React.ChangeEvent<HTMLInputElement>) =>
-                    setForm((current) => ({ ...current, redirect_uri: event.target.value }))
-                  }
-                />
-              </Field>
-              <Field label={t('oauthScopesLabel')} hint={t('oauthScopesHint')}>
-                <Input
-                  value={form.oauth_scopes}
-                  onChange={(event: React.ChangeEvent<HTMLInputElement>) =>
-                    setForm((current) => ({ ...current, oauth_scopes: event.target.value }))
-                  }
-                />
-              </Field>
-              <Field label={t('callbackModeLabel')}>
-                <Select
-                  value={form.callback_mode}
-                  options={[
-                    { value: 'long_connection', label: t('modeLongConnection') },
-                    { value: 'http', label: t('modeHttp') },
-                  ]}
-                  onChange={(value: string) =>
-                    setForm((current) => ({
-                      ...current,
-                      callback_mode: value === 'http' ? 'http' : 'long_connection',
-                    }))
-                  }
-                />
-              </Field>
-
-              {form.callback_mode === 'http' && (
-                <>
-                  <Field label={t('cardCallbackUrlLabel')}>
-                    <div className="flex items-center gap-2">
-                      <Input value={projectCardCallbackUrl} readOnly className="flex-1" />
-                      <Button
-                        variant="secondary"
-                        onClick={() => void copyText(projectCardCallbackUrl)}
-                      >
-                        <span className="icon-[ri--file-copy-line] size-4" />
-                        {t('copyUrl')}
-                      </Button>
-                    </div>
-                  </Field>
-                  <Field label={t('eventsCallbackUrlLabel')}>
-                    <div className="flex items-center gap-2">
-                      <Input value={projectEventsCallbackUrl} readOnly className="flex-1" />
-                      <Button
-                        variant="secondary"
-                        onClick={() => void copyText(projectEventsCallbackUrl)}
-                      >
-                        <span className="icon-[ri--file-copy-line] size-4" />
-                        {t('copyUrl')}
-                      </Button>
-                    </div>
-                  </Field>
-                  <Field label={t('verificationTokenLabel')}>
-                    <Input
-                      type="password"
-                      value={verificationToken}
-                      placeholder={saved?.verification_token || '可选'}
-                      onChange={(event: React.ChangeEvent<HTMLInputElement>) =>
-                        setVerificationToken(event.target.value)
-                      }
-                    />
-                  </Field>
-                  <Field label={t('encryptKeyLabel')}>
-                    <Input
-                      type="password"
-                      value={encryptKey}
-                      placeholder={saved?.encrypt_key || '可选'}
-                      onChange={(event: React.ChangeEvent<HTMLInputElement>) =>
-                        setEncryptKey(event.target.value)
-                      }
-                    />
-                  </Field>
-                </>
-              )}
-
-              {worker && (
-                <div className="flex flex-wrap items-center gap-3 rounded-lg bg-background-section px-3.5 py-2.5 text-text-secondary system-xs-regular">
-                  <Badge tone={workerTone}>{workerLabel}</Badge>
-                  {worker.last_heartbeat && (
-                    <span>
-                      {t('lastHeartbeat')}: {formatDateTime(worker.last_heartbeat)}
-                    </span>
-                  )}
-                  {worker.last_error && (
-                    <span className="text-text-warning">{worker.last_error}</span>
-                  )}
-                </div>
-              )}
-
-              <div className="flex flex-wrap items-center gap-2">
-                <Button
-                  variant="secondary"
-                  loading={testConnectionMutation.isPending}
-                  onClick={() => testConnectionMutation.mutate()}
-                >
-                  <span className="icon-[ri--plug-line] size-4" />
-                  {t('testConnection')}
-                </Button>
+                <Field label="Redirect URI" hint={t('redirectUriHint')}>
+                  <Input
+                    value={form.redirect_uri}
+                    placeholder={t('projectRedirectUriPlaceholder')}
+                    onChange={(event: React.ChangeEvent<HTMLInputElement>) =>
+                      setForm((current) => ({ ...current, redirect_uri: event.target.value }))
+                    }
+                  />
+                </Field>
+                <Field label={t('oauthScopesLabel')} hint={t('oauthScopesHint')}>
+                  <Input
+                    value={form.oauth_scopes}
+                    onChange={(event: React.ChangeEvent<HTMLInputElement>) =>
+                      setForm((current) => ({ ...current, oauth_scopes: event.target.value }))
+                    }
+                  />
+                </Field>
               </div>
-              {testResult?.ok && testResult.bot && (
-                <div className="flex items-center gap-3 rounded-lg bg-background-section px-3.5 py-2.5">
-                  {testResult.bot.avatar_url ? (
-                    <img
-                      src={testResult.bot.avatar_url}
-                      alt=""
-                      className="size-8 rounded-full object-cover"
-                    />
-                  ) : (
-                    <Avatar name={testResult.bot.app_name || 'Bot'} size={32} />
-                  )}
-                  <div className="min-w-0 flex-1">
-                    <div className="truncate text-text-primary system-sm-semibold">
-                      {testResult.bot.app_name || 'Feishu Bot'}
-                    </div>
-                    <div className="truncate text-text-tertiary system-xs-regular">
-                      {testResult.bot.open_id}
-                    </div>
-                  </div>
-                  <Badge tone="green">{t('botReady')}</Badge>
+
+              <div className="flex flex-col gap-4 border-t-[0.5px] border-divider-subtle pt-4">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <span className="text-text-secondary system-sm-medium">
+                    {t('callbackModeLabel')}
+                  </span>
+                  <SegmentedControl
+                    size="small"
+                    value={form.callback_mode}
+                    options={[
+                      { value: 'long_connection', label: t('modeLongConnectionShort') },
+                      { value: 'http', label: t('modeHttpShort') },
+                    ]}
+                    onChange={(value: FeishuCallbackMode) =>
+                      setForm((current) => ({ ...current, callback_mode: value }))
+                    }
+                  />
                 </div>
-              )}
-              {testResult && !testResult.ok && (
-                <Alert tone="error">{testResult.detail}</Alert>
-              )}
+
+                {form.callback_mode === 'http' ? (
+                  <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+                    <Field label={t('cardCallbackUrlLabel')}>
+                      <div className="flex items-center gap-2">
+                        <Input value={projectCardCallbackUrl} readOnly className="flex-1" />
+                        <Button
+                          variant="secondary"
+                          onClick={() => void copyText(projectCardCallbackUrl)}
+                        >
+                          <span className="icon-[ri--file-copy-line] size-4" />
+                          {t('copyUrl')}
+                        </Button>
+                      </div>
+                    </Field>
+                    <Field label={t('eventsCallbackUrlLabel')}>
+                      <div className="flex items-center gap-2">
+                        <Input value={projectEventsCallbackUrl} readOnly className="flex-1" />
+                        <Button
+                          variant="secondary"
+                          onClick={() => void copyText(projectEventsCallbackUrl)}
+                        >
+                          <span className="icon-[ri--file-copy-line] size-4" />
+                          {t('copyUrl')}
+                        </Button>
+                      </div>
+                    </Field>
+                    <SecretField
+                      label={t('verificationTokenLabel')}
+                      value={verificationToken}
+                      masked={saved?.verification_token ?? ''}
+                      configured={saved?.has_verification_token}
+                      placeholder={
+                        saved?.verification_token ? undefined : t('optionalPlaceholder')
+                      }
+                      onChange={setVerificationToken}
+                    />
+                    <SecretField
+                      label={t('encryptKeyLabel')}
+                      value={encryptKey}
+                      masked={saved?.encrypt_key ?? ''}
+                      configured={saved?.has_encrypt_key}
+                      placeholder={saved?.encrypt_key ? undefined : t('optionalPlaceholder')}
+                      onChange={setEncryptKey}
+                    />
+                  </div>
+                ) : (
+                  worker && (
+                    <div className="flex flex-wrap items-center gap-3 rounded-xl border-[0.5px] border-divider-subtle bg-background-section px-4 py-3 text-text-secondary system-xs-regular">
+                      <Badge tone={workerTone}>{workerLabel}</Badge>
+                      {worker.last_heartbeat && (
+                        <span className="tabular-nums">
+                          {t('lastHeartbeat')}: {formatDateTime(worker.last_heartbeat)}
+                        </span>
+                      )}
+                      {worker.last_error && (
+                        <span className="text-text-warning">{worker.last_error}</span>
+                      )}
+                    </div>
+                  )
+                )}
+              </div>
+
+              <ConnectionTestBar
+                status={connectionStatus}
+                leading={connectionLeading}
+                title={
+                  testResult?.ok && testResult.bot
+                    ? testResult.bot.app_name || 'Feishu Bot'
+                    : testResult && !testResult.ok
+                      ? t('testFailed')
+                      : t('diagnosticsTitle')
+                }
+                description={
+                  testResult?.ok && testResult.bot
+                    ? testResult.bot.open_id
+                    : testResult && !testResult.ok
+                      ? testResult.detail
+                      : t('diagnosticsDescription')
+                }
+                badge={testResult?.ok && testResult.bot ? t('botReady') : undefined}
+                actionLabel={t('testConnection')}
+                loading={testConnectionMutation.isPending}
+                onTest={() => testConnectionMutation.mutate()}
+              />
             </>
           )}
-        </FieldGroup>
-      </Panel>
+        </SettingsSection>
 
-      <div className="flex justify-end">
-        <Button
-          variant="primary"
-          disabled={!dirty}
+        <SaveBar
+          dirty={dirty}
           loading={saveMutation.isPending}
-          onClick={() => saveMutation.mutate()}
-        >
-          {t('save')}
-        </Button>
+          label={t('save')}
+          disableWhenClean
+          onSave={() => saveMutation.mutate()}
+          onReset={handleReset}
+        />
       </div>
-    </div>
+    </SettingsQueryGuard>
   )
 }

@@ -75,6 +75,10 @@ export function formatDateTime(value?: string | null): string {
   return value || '-'
 }
 
+export function copyToClipboard(_value: string): Promise<void> {
+  return Promise.resolve()
+}
+
 export function cn(...inputs: Array<string | false | null | undefined>) {
   return inputs.filter(Boolean).join(' ')
 }
@@ -122,6 +126,24 @@ export const SearchableSelect = ({ options = [], value = [], onChange }: any) =>
       React.createElement('option', { key: option.value, value: option.value }, option.label),
     ),
   )
+export const SegmentedControl = ({ options = [], value, onChange }: any) =>
+  React.createElement(
+    'div',
+    { role: 'radiogroup' },
+    options.map((option: any) =>
+      React.createElement(
+        'button',
+        {
+          key: option.value,
+          type: 'button',
+          role: 'radio',
+          'aria-checked': option.value === value,
+          onClick: () => onChange?.(option.value),
+        },
+        option.label,
+      ),
+    ),
+  )
 export const Select = ({ options = [], value, onChange }: any) =>
   React.createElement(
     'select',
@@ -147,3 +169,137 @@ export const TemplateInput = ({ value, onChange, placeholder, disabled }: any) =
   })
 export const AuthStatus = ({ title, description }: any) =>
   React.createElement('div', null, title, description)
+export const SettingsSection = ({ title, description, badge, actions, children }: any) =>
+  React.createElement(
+    'section',
+    null,
+    React.createElement('div', null, title, badge, description, actions),
+    children,
+  )
+export const SettingSwitch = ({ title, description, badge, checked, disabled, onChange }: any) =>
+  React.createElement(
+    'label',
+    null,
+    title,
+    badge,
+    description,
+    React.createElement('input', {
+      type: 'checkbox',
+      role: 'switch',
+      checked: Boolean(checked),
+      disabled,
+      onChange: (event: any) => onChange?.(event.target.checked),
+    }),
+  )
+export const SecretField = ({
+  label,
+  value,
+  masked,
+  configured,
+  disabled,
+  hint,
+  error,
+  placeholder,
+  clearLabel,
+  onClear,
+  onChange,
+}: any) =>
+  React.createElement(
+    'div',
+    null,
+    React.createElement('label', null, label),
+    Boolean(masked || configured)
+      ? React.createElement('span', null, masked ? `已配置 · ${masked}` : '已配置')
+      : null,
+    Boolean(masked || configured) && onClear
+      ? React.createElement(
+          'button',
+          { type: 'button', disabled, onClick: onClear },
+          clearLabel || '清除',
+        )
+      : null,
+    React.createElement('input', {
+      type: 'password',
+      value: value ?? '',
+      disabled,
+      placeholder,
+      onChange: (event: any) => onChange?.(event.target.value),
+    }),
+    error ? React.createElement('p', null, error) : hint ? React.createElement('p', null, hint) : null,
+  )
+export const SaveBar = ({
+  dirty,
+  loading,
+  label,
+  resetLabel,
+  onSave,
+  onReset,
+  disableWhenClean,
+  extra,
+}: any) =>
+  React.createElement(
+    'div',
+    null,
+    extra,
+    onReset && dirty
+      ? React.createElement(
+          'button',
+          { type: 'button', disabled: loading, onClick: onReset },
+          resetLabel || '放弃更改',
+        )
+      : null,
+    React.createElement(
+      'button',
+      { type: 'button', disabled: loading || (disableWhenClean && !dirty), onClick: onSave },
+      label || '保存',
+    ),
+  )
+export const ConnectionTestBar = ({
+  title,
+  description,
+  badge,
+  leading,
+  actionLabel,
+  loading,
+  disabled,
+  onTest,
+  extraActions,
+}: any) =>
+  React.createElement(
+    'div',
+    null,
+    leading,
+    React.createElement('strong', null, title),
+    badge,
+    description ? React.createElement('p', null, description) : null,
+    extraActions,
+    onTest
+      ? React.createElement(
+          'button',
+          { type: 'button', disabled: disabled || loading, onClick: onTest },
+          actionLabel,
+        )
+      : null,
+  )
+export const SettingsQueryGuard = ({
+  isLoading,
+  isError,
+  error,
+  errorTitle,
+  onRetry,
+  children,
+}: any) => {
+  if (isLoading) return React.createElement(Loading)
+  if (isError) {
+    return React.createElement(
+      'div',
+      null,
+      errorTitle,
+      errorMessage(error),
+      onRetry
+        ? React.createElement('button', { type: 'button', onClick: onRetry }, '重试')
+        : null,
+    )
+  }
+  return React.createElement(React.Fragment, null, children)
+}

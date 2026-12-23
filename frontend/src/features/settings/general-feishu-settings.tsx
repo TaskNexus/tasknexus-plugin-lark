@@ -2,22 +2,23 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import {
-  Alert,
   Avatar,
   Badge,
   Button,
+  ConnectionTestBar,
   copyToClipboard,
   errorMessage,
   Field,
-  FieldGroup,
   formatDateTime,
   Input,
-  Loading,
-  Panel,
   pluginKeys,
   pluginsApi,
-  Select,
-  Switch,
+  SaveBar,
+  SecretField,
+  SegmentedControl,
+  SettingsQueryGuard,
+  SettingsSection,
+  SettingSwitch,
   toast,
   type PluginGeneralSettingsSectionProps,
 } from '@tasknexus/plugin-sdk'
@@ -69,11 +70,6 @@ export function GeneralFeishuSettingsPanel({ onDirtyChange }: PluginGeneralSetti
     queryKey: pluginKeys.globalConfig('feishu'),
     queryFn: () => pluginsApi.getGlobalConfig<FeishuGlobalConfig>('feishu'),
   })
-  const workerStatusQuery = useQuery({
-    queryKey: feishuKeys.workerStatus(),
-    queryFn: () => feishuApi.workerStatus(),
-    refetchInterval: 15_000,
-  })
 
   const [form, setForm] = useState<EditableGlobalForm>({
     domain: 'feishu',
@@ -93,6 +89,13 @@ export function GeneralFeishuSettingsPanel({ onDirtyChange }: PluginGeneralSetti
   const [encryptKey, setEncryptKey] = useState('')
   const [initialized, setInitialized] = useState(false)
   const [testResult, setTestResult] = useState<FeishuTestConnectionResponse | null>(null)
+
+  const workerStatusQuery = useQuery({
+    queryKey: feishuKeys.workerStatus(),
+    queryFn: () => feishuApi.workerStatus(),
+    enabled: form.callback_mode === 'long_connection',
+    refetchInterval: 15_000,
+  })
 
   useEffect(() => {
     if (!configQuery.data || initialized) return
@@ -144,7 +147,7 @@ export function GeneralFeishuSettingsPanel({ onDirtyChange }: PluginGeneralSetti
       toast.success(t('saved'))
     },
     onError: (error) => {
-      toast.error(errorMessage(error, '保存飞书配置失败'))
+      toast.error(errorMessage(error, t('saveFailed')))
     },
   })
 
@@ -160,32 +163,21 @@ export function GeneralFeishuSettingsPanel({ onDirtyChange }: PluginGeneralSetti
       toast.success(t('testPassed'))
     },
     onError: (error) => {
-      setTestResult({ ok: false, detail: errorMessage(error, '连通性测试失败') })
-      toast.error(errorMessage(error, '连通性测试失败'))
+      const detail = errorMessage(error, t('testFailed'))
+      setTestResult({ ok: false, detail })
+      toast.error(detail)
     },
   })
 
   const sendTestCardMutation = useMutation({
     mutationFn: () => feishuApi.sendTestCard({ target_type: 'self' }),
     onSuccess: (result) => {
-      toast.success(result.message || '测试卡片发送成功')
+      toast.success(result.message || t('testCardSent'))
     },
     onError: (error) => {
-      toast.error(errorMessage(error, '发送测试卡片失败'))
+      toast.error(errorMessage(error, t('testCardFailed')))
     },
   })
-
-  if (configQuery.isPending) {
-    return <Loading className="py-12" />
-  }
-
-  if (configQuery.isError) {
-    return (
-      <Alert tone="error" title="加载飞书配置失败">
-        {errorMessage(configQuery.error)}
-      </Alert>
-    )
-  }
 
   const savedConfig = configQuery.data?.config
   const maskedSecret = savedConfig?.app_secret ?? ''
@@ -203,6 +195,13 @@ export function GeneralFeishuSettingsPanel({ onDirtyChange }: PluginGeneralSetti
           ? t('workerIdle')
           : t('workerStopped')
 
+  const enabledCapabilitiesCount = [
+    form.login_enabled,
+    form.auto_match_email,
+    form.chatops_enabled,
+    form.url_preview_enabled,
+  ].filter(Boolean).length
+
   const origin =
     form.site_url.trim().replace(/\/+$/, '') ||
     (typeof window !== 'undefined' ? window.location.origin : '')
@@ -214,162 +213,249 @@ export function GeneralFeishuSettingsPanel({ onDirtyChange }: PluginGeneralSetti
       await copyToClipboard(value)
       toast.success(t('copied'))
     } catch {
-      toast.error('复制失败，请手动复制')
+      toast.error(t('copyFailed'))
     }
   }
 
-  return (
-    <div className="flex flex-col gap-6 pb-8">
-      <Panel className="flex items-center justify-between gap-4 p-5">
-        <div className="flex min-w-0 flex-col gap-0.5">
-          <span className="text-text-primary system-md-semibold">{t('loginEnabled')}</span>
-          <span className="text-text-tertiary system-xs-regular">{t('loginEnabledHint')}</span>
-        </div>
-        <Switch
-          size="lg"
-          checked={form.login_enabled}
-          onChange={(checked: boolean) =>
-            setForm((current) => ({ ...current, login_enabled: checked }))
-          }
+  const handleReset = () => {
+    setForm(baseline)
+    setAppSecret('')
+    setVerificationToken('')
+    setEncryptKey('')
+    setTestResult(null)
+  }
+
+  const heartbeatSuffix =
+    form.callback_mode === 'long_connection' && worker?.last_heartbeat
+      ? `${t('lastHeartbeat')}: ${formatDateTime(worker.last_heartbeat)}`
+      : ''
+
+  const connectionStatus = testResult
+    ? testResult.ok
+      ? 'success'
+      : 'error'
+    : 'idle'
+
+  const connectionLeading =
+    testResult?.ok && testResult.bot ? (
+      testResult.bot.avatar_url ? (
+        <img
+          src={testResult.bot.avatar_url}
+          alt=""
+          className="size-8 shrink-0 rounded-full object-cover"
         />
-      </Panel>
+      ) : (
+        <Avatar name={testResult.bot.app_name || 'Bot'} size={32} />
+      )
+    ) : undefined
 
-      <Panel className="p-5">
-        <FieldGroup title={t('credentialsTitle')} description={t('credentialsDescription')}>
-          <Field label={t('domainLabel')}>
-            <Select
-              value={form.domain}
-              options={[
-                { value: 'feishu', label: t('domainFeishu') },
-                { value: 'lark', label: t('domainLark') },
-              ]}
-              onChange={(value: string) =>
-                setForm((current) => ({
-                  ...current,
-                  domain: value === 'lark' ? 'lark' : 'feishu',
-                }))
-              }
-            />
-          </Field>
-          <Field label="App ID">
-            <Input
-              value={form.app_id}
-              placeholder="cli_xxxxxxxxx"
-              onChange={(event: React.ChangeEvent<HTMLInputElement>) =>
-                setForm((current) => ({ ...current, app_id: event.target.value }))
-              }
-            />
-          </Field>
-          <Field
-            label="App Secret"
-            hint={maskedSecret ? `当前已保存密钥：${maskedSecret}（留空保持不变）` : undefined}
-          >
-            <Input
-              type="password"
-              value={appSecret}
-              placeholder={maskedSecret || '输入飞书应用 App Secret'}
-              onChange={(event: React.ChangeEvent<HTMLInputElement>) =>
-                setAppSecret(event.target.value)
-              }
-            />
-          </Field>
-          <Field label="Redirect URI" hint={t('redirectUriHint')}>
-            <Input
-              value={form.redirect_uri}
-              placeholder="http://your-domain/feishu-callback"
-              onChange={(event: React.ChangeEvent<HTMLInputElement>) =>
-                setForm((current) => ({ ...current, redirect_uri: event.target.value }))
-              }
-            />
-          </Field>
-          <Field label={t('oauthScopesLabel')} hint={t('oauthScopesHint')}>
-            <Input
-              value={form.oauth_scopes}
-              placeholder="contact:user.base:readonly offline_access"
-              onChange={(event: React.ChangeEvent<HTMLInputElement>) =>
-                setForm((current) => ({ ...current, oauth_scopes: event.target.value }))
-              }
-            />
-          </Field>
-          <Field label={t('siteUrlLabel')} hint={t('siteUrlHint')}>
-            <Input
-              value={form.site_url}
-              placeholder="https://tasknexus.example.com"
-              onChange={(event: React.ChangeEvent<HTMLInputElement>) =>
-                setForm((current) => ({ ...current, site_url: event.target.value }))
-              }
-            />
-          </Field>
-        </FieldGroup>
-      </Panel>
+  const connectionTitle =
+    testResult?.ok && testResult.bot
+      ? testResult.bot.app_name || 'Feishu Bot'
+      : testResult && !testResult.ok
+        ? t('testFailed')
+        : t('diagnosticsTitle')
 
-      <Panel className="p-5">
-        <FieldGroup title={t('featuresTitle')} description={t('featuresDescription')}>
-          <div className="flex items-center justify-between gap-4 py-1">
-            <div className="flex min-w-0 flex-col gap-0.5">
-              <span className="text-text-primary system-sm-medium">{t('autoMatchEmail')}</span>
-              <span className="text-text-tertiary system-xs-regular">
-                {t('autoMatchEmailHint')}
-              </span>
-            </div>
-            <Switch
+  const connectionDescription =
+    testResult?.ok && testResult.bot
+      ? [testResult.bot.open_id, heartbeatSuffix].filter(Boolean).join(' · ')
+      : testResult && !testResult.ok
+        ? testResult.detail
+        : [t('diagnosticsDescription'), heartbeatSuffix].filter(Boolean).join(' · ')
+
+  return (
+    <SettingsQueryGuard
+      isLoading={configQuery.isPending}
+      isError={configQuery.isError}
+      error={configQuery.error}
+      errorTitle={t('loadFailed')}
+      onRetry={() => void configQuery.refetch()}
+    >
+      <div className="flex flex-col gap-5">
+        <SettingsSection
+          icon="icon-[ri--flashlight-line]"
+          iconTone="accent"
+          title={t('featuresTitle')}
+          description={t('featuresDescription')}
+          badge={
+            <Badge
+              tone={enabledCapabilitiesCount > 0 ? 'accent' : 'gray'}
+              className="tabular-nums"
+            >
+              {`${enabledCapabilitiesCount} / 4`}
+            </Badge>
+          }
+        >
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+            <SettingSwitch
+              title={t('loginEnabled')}
+              description={t('loginEnabledHint')}
+              checked={form.login_enabled}
+              onChange={(checked: boolean) =>
+                setForm((current) => ({ ...current, login_enabled: checked }))
+              }
+            />
+            <SettingSwitch
+              title={t('autoMatchEmail')}
+              description={t('autoMatchEmailHint')}
               checked={form.auto_match_email}
               onChange={(checked: boolean) =>
                 setForm((current) => ({ ...current, auto_match_email: checked }))
               }
             />
-          </div>
-          <div className="flex items-center justify-between gap-4 border-t border-divider-subtle pt-3">
-            <div className="flex min-w-0 flex-col gap-0.5">
-              <span className="text-text-primary system-sm-medium">{t('urlPreviewEnabled')}</span>
-              <span className="text-text-tertiary system-xs-regular">
-                {t('urlPreviewEnabledHint')}
-              </span>
-            </div>
-            <Switch
+            <SettingSwitch
+              title={t('chatopsEnabled')}
+              description={t('chatopsEnabledHint')}
+              checked={form.chatops_enabled}
+              onChange={(checked: boolean) =>
+                setForm((current) => ({ ...current, chatops_enabled: checked }))
+              }
+            />
+            <SettingSwitch
+              title={t('urlPreviewEnabled')}
+              description={t('urlPreviewEnabledHint')}
               checked={form.url_preview_enabled}
               onChange={(checked: boolean) =>
                 setForm((current) => ({ ...current, url_preview_enabled: checked }))
               }
             />
           </div>
-          <div className="flex items-center justify-between gap-4 border-t border-divider-subtle pt-3">
-            <div className="flex min-w-0 flex-col gap-0.5">
-              <span className="text-text-primary system-sm-medium">{t('chatopsEnabled')}</span>
-              <span className="text-text-tertiary system-xs-regular">
-                {t('chatopsEnabledHint')}
-              </span>
-            </div>
-            <Switch
-              checked={form.chatops_enabled}
-              onChange={(checked: boolean) =>
-                setForm((current) => ({ ...current, chatops_enabled: checked }))
+        </SettingsSection>
+
+        <SettingsSection
+          icon="icon-[ri--key-2-line]"
+          iconTone="accent"
+          title={t('credentialsTitle')}
+          description={t('credentialsDescription')}
+          actions={
+            <SegmentedControl
+              size="small"
+              value={form.domain}
+              options={[
+                { value: 'feishu', label: t('domainFeishuShort') },
+                { value: 'lark', label: t('domainLarkShort') },
+              ]}
+              onChange={(value: FeishuDomain) =>
+                setForm((current) => ({ ...current, domain: value }))
               }
             />
+          }
+        >
+          <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+            <Field label="App ID">
+              <Input
+                value={form.app_id}
+                placeholder="cli_xxxxxxxxx"
+                onChange={(event: React.ChangeEvent<HTMLInputElement>) =>
+                  setForm((current) => ({ ...current, app_id: event.target.value }))
+                }
+              />
+            </Field>
+            <SecretField
+              label="App Secret"
+              value={appSecret}
+              masked={maskedSecret}
+              configured={savedConfig?.has_app_secret}
+              placeholder={maskedSecret ? undefined : t('appSecretPlaceholder')}
+              onChange={setAppSecret}
+            />
+            <Field label="Redirect URI" hint={t('redirectUriHint')}>
+              <Input
+                value={form.redirect_uri}
+                placeholder="http://your-domain/feishu-callback"
+                onChange={(event: React.ChangeEvent<HTMLInputElement>) =>
+                  setForm((current) => ({ ...current, redirect_uri: event.target.value }))
+                }
+              />
+            </Field>
+            <Field label={t('siteUrlLabel')} hint={t('siteUrlHint')}>
+              <Input
+                value={form.site_url}
+                placeholder="https://tasknexus.example.com"
+                onChange={(event: React.ChangeEvent<HTMLInputElement>) =>
+                  setForm((current) => ({ ...current, site_url: event.target.value }))
+                }
+              />
+            </Field>
+            <Field
+              label={t('oauthScopesLabel')}
+              hint={t('oauthScopesHint')}
+              className="md:col-span-2"
+            >
+              <Input
+                value={form.oauth_scopes}
+                placeholder="contact:user.base:readonly offline_access"
+                onChange={(event: React.ChangeEvent<HTMLInputElement>) =>
+                  setForm((current) => ({ ...current, oauth_scopes: event.target.value }))
+                }
+              />
+            </Field>
           </div>
-        </FieldGroup>
-      </Panel>
 
-      <Panel className="p-5">
-        <FieldGroup title={t('callbackTitle')} description={t('callbackDescription')}>
-          <Field label={t('callbackModeLabel')}>
-            <Select
+          <ConnectionTestBar
+            status={connectionStatus}
+            leading={connectionLeading}
+            title={connectionTitle}
+            description={connectionDescription}
+            badge={testResult?.ok && testResult.bot ? t('botReady') : undefined}
+            actionLabel={t('testConnection')}
+            loading={testConnectionMutation.isPending}
+            onTest={() => testConnectionMutation.mutate()}
+            extraActions={
+              <Button
+                size="small"
+                variant="secondary"
+                loading={sendTestCardMutation.isPending}
+                onClick={() => sendTestCardMutation.mutate()}
+              >
+                <span className="icon-[ri--send-plane-line] size-3.5" />
+                {t('sendTestCardSelf')}
+              </Button>
+            }
+          />
+        </SettingsSection>
+
+        <SettingsSection
+          icon="icon-[ri--webhook-line]"
+          iconTone="neutral"
+          title={t('callbackTitle')}
+          description={t('callbackDescription')}
+          actions={
+            <SegmentedControl
+              size="small"
               value={form.callback_mode}
               options={[
-                { value: 'long_connection', label: t('modeLongConnection') },
-                { value: 'http', label: t('modeHttp') },
+                { value: 'long_connection', label: t('modeLongConnectionShort') },
+                { value: 'http', label: t('modeHttpShort') },
               ]}
-              onChange={(value: string) =>
-                setForm((current) => ({
-                  ...current,
-                  callback_mode: value === 'http' ? 'http' : 'long_connection',
-                }))
+              onChange={(value: FeishuCallbackMode) =>
+                setForm((current) => ({ ...current, callback_mode: value }))
               }
             />
-          </Field>
-
-          {form.callback_mode === 'http' && (
-            <>
+          }
+        >
+          {form.callback_mode === 'long_connection' ? (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border-[0.5px] border-divider-subtle bg-background-section px-4 py-3 text-text-secondary system-xs-regular">
+              <div className="flex flex-wrap items-center gap-3">
+                {worker ? (
+                  <>
+                    <Badge tone={workerTone}>{workerLabel}</Badge>
+                    {worker.last_heartbeat && (
+                      <span className="tabular-nums">
+                        {t('lastHeartbeat')}: {formatDateTime(worker.last_heartbeat)}
+                      </span>
+                    )}
+                    {worker.last_error && (
+                      <span className="text-text-warning">{worker.last_error}</span>
+                    )}
+                  </>
+                ) : (
+                  <span className="text-text-tertiary">{t('longConnectionHint')}</span>
+                )}
+              </div>
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
               <Field label={t('cardCallbackUrlLabel')}>
                 <div className="flex items-center gap-2">
                   <Input value={cardCallbackUrl} readOnly className="flex-1" />
@@ -388,115 +474,37 @@ export function GeneralFeishuSettingsPanel({ onDirtyChange }: PluginGeneralSetti
                   </Button>
                 </div>
               </Field>
-              <Field
+              <SecretField
                 label={t('verificationTokenLabel')}
-                hint={
-                  maskedVerificationToken
-                    ? `当前已保存：${maskedVerificationToken}（留空保持不变）`
-                    : undefined
+                value={verificationToken}
+                masked={maskedVerificationToken}
+                configured={savedConfig?.has_verification_token}
+                placeholder={
+                  maskedVerificationToken ? undefined : t('verificationTokenPlaceholder')
                 }
-              >
-                <Input
-                  type="password"
-                  value={verificationToken}
-                  placeholder={maskedVerificationToken || '输入飞书事件订阅 Verification Token'}
-                  onChange={(event: React.ChangeEvent<HTMLInputElement>) =>
-                    setVerificationToken(event.target.value)
-                  }
-                />
-              </Field>
-              <Field
+                onChange={setVerificationToken}
+              />
+              <SecretField
                 label={t('encryptKeyLabel')}
-                hint={
-                  maskedEncryptKey ? `当前已保存：${maskedEncryptKey}（留空保持不变）` : undefined
-                }
-              >
-                <Input
-                  type="password"
-                  value={encryptKey}
-                  placeholder={maskedEncryptKey || '输入飞书回调 Encrypt Key'}
-                  onChange={(event: React.ChangeEvent<HTMLInputElement>) =>
-                    setEncryptKey(event.target.value)
-                  }
-                />
-              </Field>
-            </>
-          )}
-
-          {worker && (
-            <div className="flex flex-wrap items-center gap-3 rounded-lg bg-background-section px-3.5 py-2.5 text-text-secondary system-xs-regular">
-              <Badge tone={workerTone}>{workerLabel}</Badge>
-              {worker.last_heartbeat && (
-                <span>
-                  {t('lastHeartbeat')}: {formatDateTime(worker.last_heartbeat)}
-                </span>
-              )}
-              {worker.last_error && (
-                <span className="text-text-warning">{worker.last_error}</span>
-              )}
+                value={encryptKey}
+                masked={maskedEncryptKey}
+                configured={savedConfig?.has_encrypt_key}
+                placeholder={maskedEncryptKey ? undefined : t('encryptKeyPlaceholder')}
+                onChange={setEncryptKey}
+              />
             </div>
           )}
-        </FieldGroup>
-      </Panel>
+        </SettingsSection>
 
-      <Panel className="p-5">
-        <FieldGroup title={t('diagnosticsTitle')} description={t('diagnosticsDescription')}>
-          <div className="flex flex-wrap items-center gap-2">
-            <Button
-              variant="secondary"
-              loading={testConnectionMutation.isPending}
-              onClick={() => testConnectionMutation.mutate()}
-            >
-              <span className="icon-[ri--plug-line] size-4" />
-              {t('testConnection')}
-            </Button>
-            <Button
-              variant="secondary"
-              loading={sendTestCardMutation.isPending}
-              onClick={() => sendTestCardMutation.mutate()}
-            >
-              <span className="icon-[ri--send-plane-line] size-4" />
-              {t('sendTestCardSelf')}
-            </Button>
-          </div>
-          {testResult?.ok && testResult.bot && (
-            <div className="flex items-center gap-3 rounded-lg bg-background-section px-3.5 py-2.5">
-              {testResult.bot.avatar_url ? (
-                <img
-                  src={testResult.bot.avatar_url}
-                  alt=""
-                  className="size-8 rounded-full object-cover"
-                />
-              ) : (
-                <Avatar name={testResult.bot.app_name || 'Bot'} size={32} />
-              )}
-              <div className="min-w-0 flex-1">
-                <div className="truncate text-text-primary system-sm-semibold">
-                  {testResult.bot.app_name || 'Feishu Bot'}
-                </div>
-                <div className="truncate text-text-tertiary system-xs-regular">
-                  {testResult.bot.open_id}
-                </div>
-              </div>
-              <Badge tone="green">{t('botReady')}</Badge>
-            </div>
-          )}
-          {testResult && !testResult.ok && (
-            <Alert tone="error">{testResult.detail}</Alert>
-          )}
-        </FieldGroup>
-      </Panel>
-
-      <div className="flex justify-end">
-        <Button
-          variant="primary"
-          disabled={!dirty}
+        <SaveBar
+          dirty={dirty}
           loading={saveMutation.isPending}
-          onClick={() => saveMutation.mutate()}
-        >
-          {t('save')}
-        </Button>
+          label={t('save')}
+          disableWhenClean
+          onSave={() => saveMutation.mutate()}
+          onReset={handleReset}
+        />
       </div>
-    </div>
+    </SettingsQueryGuard>
   )
 }
