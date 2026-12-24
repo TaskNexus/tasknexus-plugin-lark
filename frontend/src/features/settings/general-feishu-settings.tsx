@@ -286,7 +286,7 @@ export function GeneralFeishuSettingsPanel({ onDirtyChange }: PluginGeneralSetti
             </Badge>
           }
         >
-          <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-4">
             <SettingSwitch
               title={t('loginEnabled')}
               description={t('loginEnabledHint')}
@@ -322,7 +322,9 @@ export function GeneralFeishuSettingsPanel({ onDirtyChange }: PluginGeneralSetti
           </div>
         </SettingsSection>
 
+        <div className="grid grid-cols-1 items-start gap-5 xl:grid-cols-12">
         <SettingsSection
+          className="xl:col-span-7"
           icon="icon-[ri--key-2-line]"
           iconTone="accent"
           title={t('credentialsTitle')}
@@ -416,6 +418,7 @@ export function GeneralFeishuSettingsPanel({ onDirtyChange }: PluginGeneralSetti
         </SettingsSection>
 
         <SettingsSection
+          className="xl:col-span-5"
           icon="icon-[ri--webhook-line]"
           iconTone="neutral"
           title={t('callbackTitle')}
@@ -495,6 +498,7 @@ export function GeneralFeishuSettingsPanel({ onDirtyChange }: PluginGeneralSetti
             </div>
           )}
         </SettingsSection>
+        </div>
 
         <SaveBar
           dirty={dirty}

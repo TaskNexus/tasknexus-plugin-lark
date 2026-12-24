@@ -299,6 +299,7 @@ export function ProjectFeishuSettingsPanel({
       onRetry={() => void configQuery.refetch()}
     >
       <div className="flex flex-col gap-5">
+        <div className="grid grid-cols-1 items-start gap-5 xl:grid-cols-2">
         <SettingsSection
           icon="icon-[ri--notification-3-line]"
           iconTone="accent"
@@ -444,6 +445,7 @@ export function ProjectFeishuSettingsPanel({
             </>
           )}
         </SettingsSection>
+        </div>
 
         <SettingsSection
           icon="icon-[ri--key-2-line]"
