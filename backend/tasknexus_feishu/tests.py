@@ -1,21 +1,20 @@
-import asyncio
 import base64
 from datetime import timedelta
 import hashlib
 import json
 import time
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from cryptography.hazmat.primitives import padding
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from django.contrib.auth import get_user_model
 from django.core.cache import cache
 from django.test import TestCase
-from rest_framework.test import APITestCase
+from rest_framework.test import APIClient, APITestCase
 
 from plugin_system.crypto import encrypt_secret
-from plugin_system.models import PluginGlobalConfig
+from plugin_system.models import InstalledPlugin, PluginGlobalConfig, PluginManagedService
 from projects.models import Project, ProjectMember, ProjectPluginConfig
 from tasks.models import TaskInstance
 from time_utils.utils import now
@@ -57,7 +56,6 @@ from .oauth import (
     unbind_feishu_account,
 )
 from .plugin import FeishuPlugin
-from .ws_listener import dispatch_ws_card_event
 
 User = get_user_model()
 
@@ -227,6 +225,10 @@ class FeishuConfigSecurityAndOAuthTests(TestCase):
 class FeishuNotificationsCallbacksAndEventsTests(TestCase):
     def setUp(self):
         cache.clear()
+        InstalledPlugin.objects.update_or_create(
+            plugin_id="feishu",
+            defaults={"name": "飞书集成", "version": "2.0.0", "enabled": True},
+        )
         self.owner = User.objects.create_user(
             username="owner_ev",
             password="pwd",
@@ -439,18 +441,41 @@ class FeishuNotificationsCallbacksAndEventsTests(TestCase):
             update_mock.assert_called_once()
 
     @patch("tasknexus_feishu.card_callback.forward_to_legacy_ws_client")
-    def test_ws_listener_forwards_client_id_with_form_value(self, forward_mock):
-        event = SimpleNamespace(
-            event=SimpleNamespace(
-                action=SimpleNamespace(
-                    value={"client_id": "legacy-1", "decision": "1"},
-                    form_value={"comment": "同意发布"},
-                ),
-                operator=SimpleNamespace(open_id="ou_legacy"),
-                context=SimpleNamespace(open_message_id="om_legacy", open_chat_id="oc_1"),
-            )
+    def test_internal_ws_event_forwards_legacy_client_id_with_form_value(self, forward_mock):
+        PluginManagedService.objects.create(
+            plugin_id="feishu",
+            service_name="gateway",
+            display_name="飞书长连接网关",
+            plugin_version="2.0.0",
+            runtime_driver=PluginManagedService.RuntimeDrivers.K8S,
+            desired_state=PluginManagedService.DesiredStates.RUNNING,
+            status=PluginManagedService.Statuses.READY,
+            endpoint_url="http://tn-psvc-feishu-gateway:8790",
+            encrypted_token=encrypt_secret("gw-secret-token"),
         )
-        dispatch_ws_card_event(event)
+        response = self.client.post(
+            "/api/feishu/internal/ws-event/",
+            data=json.dumps(
+                {
+                    "event_type": "card.action.trigger",
+                    "app_id": "cli_ev_app",
+                    "payload": {
+                        "header": {"event_type": "card.action.trigger"},
+                        "event": {
+                            "action": {
+                                "value": {"client_id": "legacy-1", "decision": "1"},
+                                "form_value": {"comment": "同意发布"},
+                            },
+                            "operator": {"open_id": "ou_legacy"},
+                            "context": {"open_message_id": "om_legacy", "open_chat_id": "oc_1"},
+                        },
+                    },
+                }
+            ),
+            content_type="application/json",
+            HTTP_AUTHORIZATION="Bearer gw-secret-token",
+        )
+        self.assertEqual(response.status_code, 200)
         forward_mock.assert_called_once_with(
             "legacy-1",
             {
@@ -464,29 +489,63 @@ class FeishuNotificationsCallbacksAndEventsTests(TestCase):
             },
         )
 
-    @patch("tasknexus_feishu.ws_bridge.get_channel_layer")
-    def test_ws_listener_works_inside_running_asyncio_event_loop(self, get_layer_mock):
-        sent = []
-
-        class DummyChannelLayer:
-            async def group_send(self, group, message):
-                sent.append((group, message))
-
-        get_layer_mock.return_value = DummyChannelLayer()
-        event = SimpleNamespace(
-            event=SimpleNamespace(
-                action=SimpleNamespace(value={"client_id": "legacy-async", "decision": "1"}),
-                operator=SimpleNamespace(open_id="ou_async"),
-                context=SimpleNamespace(open_message_id="om_async"),
-            )
+    def test_internal_ws_apps_and_worker_status_require_gateway_token_and_sync(self):
+        PluginManagedService.objects.create(
+            plugin_id="feishu",
+            service_name="gateway",
+            display_name="飞书长连接网关",
+            plugin_version="2.0.0",
+            runtime_driver=PluginManagedService.RuntimeDrivers.K8S,
+            desired_state=PluginManagedService.DesiredStates.RUNNING,
+            status=PluginManagedService.Statuses.READY,
+            endpoint_url="http://tn-psvc-feishu-gateway:8790",
+            encrypted_token=encrypt_secret("gw-secret-token"),
         )
 
-        async def invoke_from_loop():
-            return dispatch_ws_card_event(event)
+        unauthorized = self.client.get("/api/feishu/internal/ws-apps/")
+        self.assertEqual(unauthorized.status_code, 401)
 
-        asyncio.run(invoke_from_loop())
-        self.assertEqual(len(sent), 1)
-        self.assertEqual(sent[0][0], "feishu_legacy_ws_legacy-async")
+        authorized = self.client.get(
+            "/api/feishu/internal/ws-apps/",
+            HTTP_AUTHORIZATION="Bearer gw-secret-token",
+        )
+        self.assertEqual(authorized.status_code, 200)
+        body = authorized.json()
+        self.assertEqual(body["primary_app_id"], "cli_ev_app")
+        self.assertEqual(len(body["apps"]), 1)
+        self.assertEqual(body["apps"][0]["app_id"], "cli_ev_app")
+        self.assertEqual(body["apps"][0]["app_secret"], "sec_ev_123")
+
+        mock_put_response = MagicMock(ok=True, status_code=200)
+        mock_put_response.json.return_value = {"synced": 1}
+        with patch("tasknexus_feishu.gateway_client.requests.put", return_value=mock_put_response) as put_mock:
+            FeishuGlobalConfigHandler().after_save({})
+            put_mock.assert_called_once()
+            self.assertEqual(put_mock.call_args.args[0], "http://tn-psvc-feishu-gateway:8790/internal/apps")
+
+        mock_get_response = MagicMock(ok=True, status_code=200)
+        mock_get_response.json.return_value = {
+            "primary_app_id": "cli_ev_app",
+            "apps": {
+                "cli_ev_app": {
+                    "connected": True,
+                    "status": "connected",
+                    "connected_at": "2026-12-25T02:00:00Z",
+                    "last_heartbeat": "2026-12-25T02:01:00Z",
+                    "last_error": "",
+                    "events_received": 5,
+                }
+            },
+        }
+        api_client = APIClient()
+        api_client.force_authenticate(user=self.owner)
+        with patch("tasknexus_feishu.gateway_client.requests.get", return_value=mock_get_response):
+            worker_response = api_client.get("/api/feishu/worker-status/")
+            self.assertEqual(worker_response.status_code, 200)
+            payload = worker_response.json()
+            self.assertTrue(payload["worker"]["connected"])
+            self.assertEqual(payload["managed_service"]["runtime_driver"], "k8s")
+            self.assertEqual(payload["managed_service"]["status"], "READY")
 
     def test_url_preview_chatops_and_approval_v4_event_forwarding(self):
         preview = handle_url_preview_event(
@@ -578,6 +637,10 @@ class FeishuNotificationsCallbacksAndEventsTests(TestCase):
 class FeishuViewsTests(APITestCase):
     def setUp(self):
         cache.clear()
+        InstalledPlugin.objects.update_or_create(
+            plugin_id="feishu",
+            defaults={"name": "飞书集成", "version": "2.0.0", "enabled": True},
+        )
         self.owner = User.objects.create_user(
             username="tester",
             password="pwd",

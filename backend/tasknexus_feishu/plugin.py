@@ -2,7 +2,6 @@ from django.urls import re_path
 
 from plugin_system.base import (
     PluginAuthProvider,
-    PluginBackgroundWorker,
     PluginGlobalConfigHandler,
     PluginMcpTool,
     PluginParamControlType,
@@ -26,7 +25,7 @@ from .config_schema import (
 class FeishuPlugin(TaskNexusPlugin):
     plugin_id = PLUGIN_ID
     name = "飞书集成"
-    version = "1.3.0"
+    version = "2.0.0"
     description = (
         "提供飞书/Lark 多域名与项目级凭证覆盖、扫码与 OAuth 令牌自动刷新、"
         "第三方账号环境变量注入、群聊与通讯录参数控件、Card 2.0 表单直批与话题加急通知、"
@@ -47,17 +46,6 @@ class FeishuPlugin(TaskNexusPlugin):
 
         return [
             re_path(r"^feishu/ws/?$", FeishuLegacyWSBridgeConsumer.as_asgi()),
-        ]
-
-    def get_background_workers(self) -> list[PluginBackgroundWorker]:
-        from .ws_listener import run_feishu_ws_listener
-
-        return [
-            PluginBackgroundWorker(
-                name="feishu_ws_listener",
-                target=run_feishu_ws_listener,
-                description="飞书多应用长连接事件与回调守护",
-            )
         ]
 
     def get_param_control_types(self) -> list[PluginParamControlType]:

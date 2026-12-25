@@ -48,6 +48,15 @@ export type FeishuProjectConfig = {
   has_webhook_secret?: boolean
 }
 
+export type FeishuManagedServiceMeta = {
+  available: boolean
+  service_name: string
+  status: string
+  runtime_driver: 'k8s' | 'process' | 'external' | ''
+  external_override_enabled: boolean
+  endpoint_url: string
+}
+
 export type FeishuWorkerStatusResponse = {
   source?: 'global' | 'project'
   domain?: FeishuDomain
@@ -59,7 +68,9 @@ export type FeishuWorkerStatusResponse = {
     connected_at: string | null
     last_heartbeat: string | null
     last_error: string
+    events_received?: number
   }
+  managed_service?: FeishuManagedServiceMeta
 }
 
 export type FeishuBindingStatus = {

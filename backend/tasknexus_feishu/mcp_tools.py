@@ -11,9 +11,9 @@ from .approval_v4 import create_approval_instance, get_approval_instance
 from .config_schema import (
     PLUGIN_ID,
     URGENT_MODE_NONE,
-    get_feishu_ws_status,
     resolve_effective_feishu_credentials,
 )
+from .gateway_client import fetch_gateway_status
 from .feishu_api import (
     build_markdown_card,
     fetch_visible_feishu_chats,
@@ -40,13 +40,15 @@ def build_feishu_mcp_tools() -> list[PluginMcpTool]:
         project = _resolve_authorized_project(user, arguments.get("project_id"))
         credentials = resolve_effective_feishu_credentials(project)
         app_id = credentials.get("app_id", "")
+        worker, managed_service = fetch_gateway_status(app_id=app_id)
         return {
             "configured": bool(app_id and credentials.get("app_secret")),
             "source": credentials.get("source"),
             "domain": credentials.get("domain"),
             "app_id": app_id,
             "callback_mode": credentials.get("callback_mode"),
-            "worker": get_feishu_ws_status(app_id=app_id),
+            "worker": worker,
+            "managed_service": managed_service,
         }
 
     def feishu_list_chats(user, arguments):

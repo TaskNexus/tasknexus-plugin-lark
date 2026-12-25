@@ -1,8 +1,8 @@
 {
   "id": "feishu",
   "name": "飞书集成",
-  "version": "1.6.1",
-  "description": "提供飞书/Lark 多域名与项目级凭证覆盖、扫码与 OAuth 令牌自动刷新、第三方账号环境变量注入、群聊与通讯录参数控件、Card 2.0 表单直批与话题加急通知、链接预览与 ChatOps、文件推送、官方审批 V4、跨插件服务与 MCP 工具。",
+  "version": "2.0.0",
+  "description": "提供飞书/Lark 多域名与项目级凭证覆盖、扫码与 OAuth 令牌自动刷新、第三方账号环境变量注入、群聊与通讯录参数控件、Card 2.0 表单直批与话题加急通知、链接预览与 ChatOps、文件推送、官方审批 V4、独立托管长连接网关、跨插件服务与 MCP 工具。",
   "author": "TaskNexus",
   "homepage": "https://github.com/TaskNexus/tasknexus-plugin-lark",
   "icon": "_assets/icon.svg",
@@ -15,7 +15,7 @@
     "mcp"
   ],
   "min_platform_version": "1.0.0",
-  "sdk_version": "^2.11.0",
+  "sdk_version": "^2.13.0",
   "backend": {
     "entry": "tasknexus_feishu.plugin:FeishuPlugin",
     "app_label": "feishu",
@@ -29,5 +29,44 @@
     ],
     "public": true
   },
+  "services": [
+    {
+      "name": "gateway",
+      "display_name": "飞书长连接网关",
+      "port": 8790,
+      "health_path": "/health",
+      "startup_timeout_seconds": 30,
+      "auth": {
+        "mode": "bearer",
+        "token_env": "FEISHU_GATEWAY_TOKEN"
+      },
+      "env": {
+        "FEISHU_GATEWAY_BIND": "0.0.0.0:${PORT}",
+        "TASKNEXUS_BACKEND_URL": "${HOST_INTERNAL_URL}"
+      },
+      "container": {
+        "image": "registry.cn-hangzhou.aliyuncs.com/tasknexus/feishu-gateway:2.0.0",
+        "resources": {
+          "cpu_request": "50m",
+          "cpu_limit": "500m",
+          "memory_request": "32Mi",
+          "memory_limit": "128Mi"
+        }
+      },
+      "binary": {
+        "platforms": {
+          "linux-amd64": {
+            "url": "http://git.gem.io/api/v4/projects/tasknexus%2Ftasknexus-plugin-registry/packages/generic/feishu-gateway/2.0.0/feishu-gateway-linux-amd64",
+            "sha256": "984c41760ad1ff85e561eb2b6b14e24ab61c7df0d365f755bc2e9463618b1315"
+          },
+          "linux-arm64": {
+            "url": "http://git.gem.io/api/v4/projects/tasknexus%2Ftasknexus-plugin-registry/packages/generic/feishu-gateway/2.0.0/feishu-gateway-linux-arm64",
+            "sha256": "2c9385a0f3177ff0edaf72126dfd90ca3cc03cf7cd9d2fe3dd5e986ed26e1119"
+          }
+        },
+        "args": []
+      }
+    }
+  ],
   "icon_dark": "_assets/icon_dark.svg"
 }

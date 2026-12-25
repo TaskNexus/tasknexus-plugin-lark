@@ -183,6 +183,14 @@ describe('tasknexus-plugin-lark frontend plugin', () => {
         last_heartbeat: '2026-01-01T00:00:00Z',
         last_error: '',
       },
+      managed_service: {
+        available: true,
+        service_name: 'gateway',
+        status: 'READY',
+        runtime_driver: 'k8s',
+        external_override_enabled: false,
+        endpoint_url: 'http://tn-psvc-feishu-gateway:8790',
+      },
     })
 
     const queryClient = new QueryClient({
@@ -195,6 +203,7 @@ describe('tasknexus-plugin-lark frontend plugin', () => {
     )
 
     expect(await screen.findByText('3 / 4')).toBeTruthy()
+    expect(await screen.findByText('gatewayDriverK8s')).toBeTruthy()
     fireEvent.click(screen.getByRole('radio', { name: 'modeHttpShort' }))
     expect(screen.getByDisplayValue('https://tn.example.com/api/feishu/card-callback/')).toBeTruthy()
     expect(screen.getByText('已配置 · vt***')).toBeTruthy()

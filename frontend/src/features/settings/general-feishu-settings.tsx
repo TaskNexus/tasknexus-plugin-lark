@@ -184,16 +184,35 @@ export function GeneralFeishuSettingsPanel({ onDirtyChange }: PluginGeneralSetti
   const maskedVerificationToken = savedConfig?.verification_token ?? ''
   const maskedEncryptKey = savedConfig?.encrypt_key ?? ''
   const worker = workerStatusQuery.data?.worker
+  const managedService = workerStatusQuery.data?.managed_service
   const workerTone =
-    worker?.status === 'connected' ? 'green' : worker?.status === 'error' ? 'red' : 'gray'
+    worker?.status === 'connected'
+      ? 'green'
+      : worker?.status === 'error'
+        ? 'red'
+        : worker?.status === 'connecting'
+          ? 'accent'
+          : 'gray'
   const workerLabel =
     worker?.status === 'connected'
       ? t('workerConnected')
-      : worker?.status === 'error'
-        ? t('workerError')
-        : worker?.status === 'idle'
-          ? t('workerIdle')
-          : t('workerStopped')
+      : worker?.status === 'connecting'
+        ? t('workerConnecting')
+        : worker?.status === 'error'
+          ? t('workerError')
+          : worker?.status === 'idle'
+            ? t('workerIdle')
+            : t('workerStopped')
+  const gatewayDriverLabel =
+    managedService?.available
+      ? managedService.external_override_enabled || managedService.runtime_driver === 'external'
+        ? t('gatewayDriverExternal')
+        : managedService.runtime_driver === 'k8s'
+          ? t('gatewayDriverK8s')
+          : managedService.runtime_driver === 'process'
+            ? t('gatewayDriverProcess')
+            : ''
+      : ''
 
   const enabledCapabilitiesCount = [
     form.login_enabled,
@@ -438,11 +457,12 @@ export function GeneralFeishuSettingsPanel({ onDirtyChange }: PluginGeneralSetti
           }
         >
           {form.callback_mode === 'long_connection' ? (
-            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border-[0.5px] border-divider-subtle bg-background-section px-4 py-3 text-text-secondary system-xs-regular">
-              <div className="flex flex-wrap items-center gap-3">
+            <div className="flex flex-col gap-2 rounded-xl border-[0.5px] border-divider-subtle bg-background-section px-4 py-3 text-text-secondary system-xs-regular">
+              <div className="flex flex-wrap items-center gap-2.5">
                 {worker ? (
                   <>
                     <Badge tone={workerTone}>{workerLabel}</Badge>
+                    {gatewayDriverLabel && <Badge tone="accent">{gatewayDriverLabel}</Badge>}
                     {worker.last_heartbeat && (
                       <span className="tabular-nums">
                         {t('lastHeartbeat')}: {formatDateTime(worker.last_heartbeat)}
@@ -456,6 +476,7 @@ export function GeneralFeishuSettingsPanel({ onDirtyChange }: PluginGeneralSetti
                   <span className="text-text-tertiary">{t('longConnectionHint')}</span>
                 )}
               </div>
+              {worker && <span className="text-text-tertiary">{t('gatewayManageHint')}</span>}
             </div>
           ) : (
             <div className="grid grid-cols-1 gap-4 md:grid-cols-2">

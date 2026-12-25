@@ -24,9 +24,6 @@ VALID_URGENT_MODES = {URGENT_MODE_NONE, URGENT_MODE_APP, URGENT_MODE_SMS, URGENT
 DEFAULT_OAUTH_SCOPES = "contact:user.base:readonly offline_access"
 
 CONFIG_VERSION_CACHE_KEY = "tasknexus:feishu:config_version"
-WS_STATUS_CACHE_KEY = "tasknexus:feishu:ws_status"
-WS_STATUS_APP_CACHE_PREFIX = "tasknexus:feishu:ws_status:app:"
-WS_STATUS_TTL_SECONDS = 120
 
 PROJECT_SCOPE_PREFIX = "project:"
 
@@ -437,30 +434,6 @@ def get_feishu_config_version() -> str:
     return str(cache.get(CONFIG_VERSION_CACHE_KEY) or "")
 
 
-def set_feishu_ws_status(payload: dict, app_id: str = "") -> None:
-    if app_id:
-        cache.set(f"{WS_STATUS_APP_CACHE_PREFIX}{app_id}", payload, timeout=WS_STATUS_TTL_SECONDS)
-    else:
-        cache.set(WS_STATUS_CACHE_KEY, payload, timeout=WS_STATUS_TTL_SECONDS)
-
-
-def get_feishu_ws_status(app_id: str = "") -> dict:
-    if app_id:
-        cached = cache.get(f"{WS_STATUS_APP_CACHE_PREFIX}{app_id}")
-        if isinstance(cached, dict):
-            return cached
-    cached = cache.get(WS_STATUS_CACHE_KEY)
-    if isinstance(cached, dict) and not app_id:
-        return cached
-    return {
-        "connected": False,
-        "status": "stopped",
-        "connected_at": None,
-        "last_heartbeat": None,
-        "last_error": "",
-    }
-
-
 class FeishuGlobalConfigHandler(PluginGlobalConfigHandler):
     plugin_id = PLUGIN_ID
 
@@ -530,6 +503,9 @@ class FeishuGlobalConfigHandler(PluginGlobalConfigHandler):
 
     def after_save(self, config: dict) -> None:
         bump_feishu_config_version()
+        from .gateway_client import push_apps_to_gateway
+
+        push_apps_to_gateway()
 
 
 class FeishuProjectConfigHandler(ProjectPluginConfigHandler):
@@ -613,3 +589,6 @@ class FeishuProjectConfigHandler(ProjectPluginConfigHandler):
 
     def after_save(self, project, config: dict) -> None:
         bump_feishu_config_version()
+        from .gateway_client import push_apps_to_gateway
+
+        push_apps_to_gateway()

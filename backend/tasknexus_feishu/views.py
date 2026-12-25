@@ -1,3 +1,4 @@
+import json
 import logging
 
 from django.contrib.auth import get_user_model
@@ -36,10 +37,15 @@ from .config_schema import (
     build_chat_applink,
     get_feishu_project_runtime_config,
     get_feishu_runtime_credentials,
-    get_feishu_ws_status,
+    list_long_connection_app_targets,
     normalize_domain,
     resolve_effective_feishu_credentials,
     resolve_feishu_endpoints,
+)
+from .gateway_client import (
+    build_gateway_apps_payload,
+    fetch_gateway_status,
+    verify_gateway_bearer_token,
 )
 from .feishu_api import (
     FeishuApiError,
@@ -115,13 +121,15 @@ class FeishuWorkerStatusView(APIView):
             return Response({"detail": str(exc)}, status=status.HTTP_403_FORBIDDEN)
         credentials = resolve_effective_feishu_credentials(project)
         app_id = credentials.get("app_id", "")
+        worker, managed_service = fetch_gateway_status(app_id=app_id)
         return Response(
             {
                 "source": credentials.get("source"),
                 "domain": credentials.get("domain"),
                 "app_id": app_id,
                 "callback_mode": credentials.get("callback_mode"),
-                "worker": get_feishu_ws_status(app_id=app_id),
+                "worker": worker,
+                "managed_service": managed_service,
             }
         )
 
@@ -738,4 +746,54 @@ class FeishuCardCallbackView(View):
             return JsonResponse({"detail": str(exc)}, status=exc.status_code)
 
         result = _dispatch_http_callback_or_event(body, credentials)
+        return JsonResponse(result)
+
+
+@method_decorator(csrf_exempt, name="dispatch")
+class FeishuInternalWsAppsView(View):
+    def get(self, request):
+        if not verify_gateway_bearer_token(request):
+            return JsonResponse({"detail": "飞书托管网关鉴权令牌无效。"}, status=401)
+        return JsonResponse(build_gateway_apps_payload())
+
+
+@method_decorator(csrf_exempt, name="dispatch")
+class FeishuInternalWsEventView(View):
+    def post(self, request):
+        if not verify_gateway_bearer_token(request):
+            return JsonResponse({"detail": "飞书托管网关鉴权令牌无效。"}, status=401)
+        try:
+            envelope = json.loads(request.body)
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return JsonResponse({"detail": "网关事件请求体必须是合法 JSON。"}, status=400)
+        if not isinstance(envelope, dict):
+            return JsonResponse({"detail": "网关事件请求体必须是 JSON 对象。"}, status=400)
+
+        payload = envelope.get("payload")
+        if not isinstance(payload, dict):
+            return JsonResponse({"detail": "网关事件 payload 必须是 JSON 对象。"}, status=400)
+
+        event_type = str(envelope.get("event_type") or "").strip()
+        app_id = str(envelope.get("app_id") or request.headers.get("X-Feishu-App-Id") or "").strip()
+        if event_type:
+            header = payload.get("header")
+            if not isinstance(header, dict) or not header.get("event_type"):
+                payload = {
+                    **payload,
+                    "header": {
+                        **(header if isinstance(header, dict) else {}),
+                        "event_type": event_type,
+                    },
+                }
+
+        credentials = None
+        if app_id:
+            for candidate in list_long_connection_app_targets():
+                if candidate.get("app_id") == app_id:
+                    credentials = candidate
+                    break
+        if credentials is None:
+            credentials = resolve_effective_feishu_credentials(None)
+
+        result = _dispatch_http_callback_or_event(payload, credentials)
         return JsonResponse(result)

@@ -6,6 +6,8 @@ from .views import (
     FeishuBoundUsersView,
     FeishuCardCallbackView,
     FeishuChatsView,
+    FeishuInternalWsAppsView,
+    FeishuInternalWsEventView,
     FeishuLoginStatusView,
     FeishuProjectDefaultsView,
     FeishuSendTestCardView,
@@ -52,4 +54,6 @@ urlpatterns = [
         FeishuCardCallbackView.as_view(),
         name="feishu-project-events",
     ),
+    path("internal/ws-apps/", FeishuInternalWsAppsView.as_view(), name="feishu-internal-ws-apps"),
+    path("internal/ws-event/", FeishuInternalWsEventView.as_view(), name="feishu-internal-ws-event"),
 ]
