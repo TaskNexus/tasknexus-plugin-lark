@@ -41,8 +41,10 @@ jobs:
           else
             VERSION="${GITHUB_REF_NAME#v}"
           fi
+          OWNER_LOWER="$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "tag=v${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "owner_lower=${OWNER_LOWER}" >> "$GITHUB_OUTPUT"
 
       - uses: actions/setup-go@v5
         with:
@@ -75,7 +77,7 @@ jobs:
           file: gateway/Dockerfile
           platforms: linux/amd64,linux/arm64
           push: true
-          tags: ghcr.io/${{ github.repository_owner }}/feishu-gateway:${{ steps.version.outputs.version }}
+          tags: ghcr.io/${{ steps.version.outputs.owner_lower }}/feishu-gateway:${{ steps.version.outputs.version }}
 
       - name: Upload gateway binaries to GitHub Release
         env:
