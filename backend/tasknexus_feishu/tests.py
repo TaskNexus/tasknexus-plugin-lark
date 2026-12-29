@@ -660,9 +660,9 @@ class FeishuNotificationsCallbacksAndEventsTests(TestCase):
                 {"text": "已发布内网", "color": "green"},
             ],
             fields=[
-                {"label": "构建分支", "value": "`release/2.6`"},
-                {"label": "构建环境", "value": "`dev`"},
-                {"label": "包体类型", "value": "`apk`"},
+                {"label": "分支", "value": "`release/2.6`"},
+                {"label": "环境", "value": "`dev`"},
+                {"label": "包体", "value": "`apk`"},
                 {"label": "更新说明", "value": "这是一段很长的更新说明内容用于验证自动切换为整行展示"},
             ],
             template="green",
@@ -681,6 +681,7 @@ class FeishuNotificationsCallbacksAndEventsTests(TestCase):
             footer_right="12-29 10:00",
         )
         self._assert_no_column_corner_radius(hero_card)
+        self.assertEqual(hero_card["config"]["width_mode"], "compact")
         self.assertEqual(hero_card["header"]["subtitle"]["content"], "宝石特攻队 · 任务 #4821")
         self.assertEqual(
             [item["text"]["content"] for item in hero_card["header"]["text_tag_list"]],
@@ -786,7 +787,9 @@ class FeishuNotificationsCallbacksAndEventsTests(TestCase):
             self.assertTrue(result["ok"])
             self.assertEqual(result["message_id"], "om_test_1")
             sent_card = send_card_mock.call_args.args[2]
-            self.assertIn("【预览测试】", sent_card["config"]["summary"]["content"])
+            self.assertIn("【预览】", sent_card["config"]["summary"]["content"])
+            self.assertEqual(sent_card["config"]["width_mode"], "compact")
+            self.assertNotIn("subtitle", sent_card["header"])
             self._assert_no_column_corner_radius(sent_card)
 
         unbound_result = plugin.send_test_task_notification(

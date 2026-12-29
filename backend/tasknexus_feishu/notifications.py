@@ -522,11 +522,12 @@ def prepare_links_with_feishu_qrcodes(
     return prepared
 
 
-def _format_compact_timestamp(started_at: str) -> str:
-    cleaned = str(started_at or "").strip()
-    if len(cleaned) == 19 and cleaned[4] == "-" and cleaned[10] == " " and cleaned[13] == ":":
-        return cleaned[5:16]
-    return cleaned
+def _is_default_task_subtitle(subtitle: str, task_id: object) -> bool:
+    cleaned = str(subtitle or "").strip()
+    if not cleaned or task_id in (None, ""):
+        return False
+    suffix = f"任务 #{task_id}"
+    return cleaned == suffix or cleaned.endswith(f" · {suffix}")
 
 
 def build_terminal_notification_card(
@@ -537,7 +538,9 @@ def build_terminal_notification_card(
     is_test: bool = False,
 ) -> dict:
     card_title = str(payload.get("card_title") or payload.get("title") or "TaskNexus 通知").strip()
-    card_subtitle = str(payload.get("card_subtitle") or "").strip()
+    task_id = payload.get("task_id")
+    raw_subtitle = str(payload.get("card_subtitle") or "").strip()
+    card_subtitle = "" if _is_default_task_subtitle(raw_subtitle, task_id) else raw_subtitle
     status_tag = str(payload.get("status_tag") or "").strip()
     status_tag_color = str(payload.get("status_tag_color") or "").strip()
     icon_token = str(payload.get("icon_token") or "").strip()
@@ -553,19 +556,20 @@ def build_terminal_notification_card(
     summary_parts = [part for part in (card_title, status_tag) if part]
     summary_text = " · ".join(summary_parts)
     if is_test and summary_text:
-        summary_text = f"【预览测试】{summary_text}"
+        summary_text = f"【预览】{summary_text}"
 
     creator_username = str(payload.get("creator_username") or "").strip()
     duration = str(payload.get("duration") or "").strip()
-    started_at = _format_compact_timestamp(str(payload.get("started_at") or "").strip())
 
     footer_left_parts: list[str] = []
     if is_test:
         footer_left_parts.append("预览")
+    if task_id not in (None, ""):
+        footer_left_parts.append(f"#{task_id}")
     if creator_username:
         footer_left_parts.append(creator_username)
     if duration:
-        footer_left_parts.append(f"耗时 {duration}")
+        footer_left_parts.append(duration)
     footer_left = " · ".join(footer_left_parts)
 
     return build_markdown_card(
@@ -585,8 +589,9 @@ def build_terminal_notification_card(
         links=links if links is not None else payload.get("links") or [],
         error_summary=error_summary,
         footer_left=footer_left,
-        footer_right=started_at,
+        footer_right="",
         include_detail_button=include_detail_button,
+        width_mode="compact",
     )
 
 

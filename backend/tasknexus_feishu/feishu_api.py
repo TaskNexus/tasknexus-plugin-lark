@@ -119,7 +119,7 @@ def fetch_bot_info(credentials: dict) -> dict:
 
 MAX_CARD_QRCODE_LINKS = 6
 MAX_HEADER_TEXT_TAGS = 3
-COMPACT_FIELD_MAX_DISPLAY_WIDTH = 28
+COMPACT_FIELD_MAX_DISPLAY_WIDTH = 20
 
 FEISHU_TEXT_TAG_COLOR_MAP = {
     "grey": "neutral",
@@ -401,6 +401,7 @@ def build_markdown_card(
     footer_left: str = "",
     footer_right: str = "",
     include_detail_button: bool = True,
+    width_mode: str = "compact",
 ) -> dict:
     qr_links: list[dict] = []
     plain_links: list[dict] = []
@@ -629,7 +630,10 @@ def build_markdown_card(
     if header_text_tags:
         header["text_tag_list"] = header_text_tags
 
-    card_config: dict = {"update_multi": True, "width_mode": "fill"}
+    card_config: dict = {
+        "update_multi": True,
+        "width_mode": width_mode or "compact",
+    }
     clean_summary = str(summary or "").strip()
     if clean_summary:
         card_config["summary"] = {"content": clean_summary}
