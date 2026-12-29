@@ -117,6 +117,129 @@ def fetch_bot_info(credentials: dict) -> dict:
     }
 
 
+MAX_CARD_QRCODE_LINKS = 6
+
+
+def _build_single_qrcode_hero_element(link: dict) -> dict:
+    left_elements: list[dict] = []
+    subtitle = str(link.get("subtitle") or "").strip()
+    if subtitle:
+        left_elements.append({"tag": "markdown", "content": f"**{subtitle}**"})
+    left_elements.append(
+        {
+            "tag": "button",
+            "text": {"tag": "plain_text", "content": str(link.get("label") or "下载安装包 →")},
+            "type": "primary_filled",
+            "width": "fill",
+            "behaviors": [{"type": "open_url", "default_url": str(link["url"])}],
+        }
+    )
+    caption = str(link.get("qrcode_caption") or "").strip() or "扫码直接安装"
+    right_elements: list[dict] = [
+        {
+            "tag": "img",
+            "img_key": str(link["img_key"]),
+            "alt": {"tag": "plain_text", "content": str(link.get("label") or "扫码下载")},
+            "custom_width": 104,
+            "scale_type": "fit_horizontal",
+            "corner_radius": "6px",
+            "preview": True,
+        },
+        {
+            "tag": "markdown",
+            "text_align": "center",
+            "content": f"<font color='grey'>{caption}</font>",
+        },
+    ]
+    return {
+        "tag": "column_set",
+        "flex_mode": "none",
+        "horizontal_spacing": "12px",
+        "horizontal_align": "left",
+        "columns": [
+            {
+                "tag": "column",
+                "width": "weighted",
+                "weight": 1,
+                "background_style": "blue-50",
+                "padding": "12px 12px 12px 12px",
+                "vertical_align": "center",
+                "vertical_spacing": "8px",
+                "elements": left_elements,
+            },
+            {
+                "tag": "column",
+                "width": "114px",
+                "vertical_align": "center",
+                "vertical_spacing": "4px",
+                "elements": right_elements,
+            },
+        ],
+    }
+
+
+def _build_multi_qrcode_grid_elements(qr_links: list[dict]) -> list[dict]:
+    rows: list[dict] = []
+    for row_start in range(0, len(qr_links), 3):
+        row_items = qr_links[row_start : row_start + 3]
+        columns: list[dict] = []
+        for item in row_items:
+            label = str(item.get("label") or "扫码下载").strip()
+            url = str(item["url"])
+            column_elements: list[dict] = [
+                {
+                    "tag": "img",
+                    "img_key": str(item["img_key"]),
+                    "alt": {"tag": "plain_text", "content": label},
+                    "custom_width": 88,
+                    "scale_type": "fit_horizontal",
+                    "corner_radius": "6px",
+                    "preview": True,
+                },
+                {
+                    "tag": "markdown",
+                    "text_align": "center",
+                    "content": f"[{label}]({url})",
+                },
+            ]
+            subtitle = str(item.get("subtitle") or "").strip()
+            if subtitle:
+                column_elements.append(
+                    {
+                        "tag": "markdown",
+                        "text_align": "center",
+                        "content": f"<font color='grey'>{subtitle}</font>",
+                    }
+                )
+            columns.append(
+                {
+                    "tag": "column",
+                    "width": "weighted",
+                    "weight": 1,
+                    "background_style": "grey-100",
+                    "padding": "8px 8px 8px 8px",
+                    "vertical_align": "top",
+                    "vertical_spacing": "4px",
+                    "elements": column_elements,
+                }
+            )
+        if len(row_items) == 3:
+            flex_mode = "trisect"
+        elif len(row_items) == 2:
+            flex_mode = "bisect"
+        else:
+            flex_mode = "none"
+        rows.append(
+            {
+                "tag": "column_set",
+                "flex_mode": flex_mode,
+                "horizontal_spacing": "8px",
+                "columns": columns,
+            }
+        )
+    return rows
+
+
 def build_markdown_card(
     title: str,
     content: str,
@@ -126,10 +249,49 @@ def build_markdown_card(
     custom_width: int | None = None,
     detail_url: str = "",
     detail_button_text: str = "查看任务详情",
+    *,
+    subtitle: str = "",
+    status_tag: str = "",
+    status_tag_color: str = "",
+    icon_token: str = "",
+    summary: str = "",
+    links: list[dict] | None = None,
+    error_summary: str = "",
+    footer_left: str = "",
+    footer_right: str = "",
+    include_detail_button: bool = True,
 ) -> dict:
+    qr_links: list[dict] = []
+    plain_links: list[dict] = []
+    for raw_link in links or []:
+        if not isinstance(raw_link, dict):
+            continue
+        url = str(raw_link.get("url") or "").strip()
+        if not url:
+            continue
+        img_key = str(raw_link.get("img_key") or "").strip()
+        if raw_link.get("show_qrcode") and img_key and len(qr_links) < MAX_CARD_QRCODE_LINKS:
+            qr_links.append({**raw_link, "url": url, "img_key": img_key})
+        else:
+            plain_links.append({**raw_link, "url": url})
+
     elements: list[dict] = []
+    if len(qr_links) == 1:
+        elements.append(_build_single_qrcode_hero_element(qr_links[0]))
+
     if content:
         elements.append({"tag": "markdown", "content": content})
+
+    if len(qr_links) >= 2:
+        elements.extend(_build_multi_qrcode_grid_elements(qr_links))
+
+    if plain_links:
+        link_tokens = [
+            f"[{str(item.get('label') or '打开链接').strip()}]({item['url']})"
+            for item in plain_links
+        ]
+        elements.append({"tag": "markdown", "content": " · ".join(link_tokens)})
+
     if image_key:
         image_element: dict = {
             "tag": "img",
@@ -139,23 +301,105 @@ def build_markdown_card(
         if custom_width is not None:
             image_element["custom_width"] = max(278, min(580, int(custom_width)))
         elements.append(image_element)
-    if detail_url:
-        elements.append({"tag": "hr"})
+
+    clean_error_summary = str(error_summary or "").strip()
+    if clean_error_summary:
         elements.append(
             {
-                "tag": "button",
-                "text": {"tag": "plain_text", "content": detail_button_text},
-                "type": "default",
-                "behaviors": [{"type": "open_url", "default_url": detail_url}],
+                "tag": "collapsible_panel",
+                "expanded": False,
+                "header": {
+                    "title": {"tag": "plain_text", "content": "查看报错摘要（点击展开）"}
+                },
+                "border": {"color": "red", "corner_radius": "6px"},
+                "elements": [{"tag": "markdown", "content": f"```\n{clean_error_summary}\n```"}],
             }
         )
+
+    clean_footer_left = str(footer_left or "").strip()
+    clean_footer_right = str(footer_right or "").strip()
+    show_detail = bool(include_detail_button and detail_url)
+    if show_detail or clean_footer_left or clean_footer_right:
+        elements.append({"tag": "hr"})
+        if clean_footer_left or clean_footer_right:
+            footer_columns: list[dict] = []
+            if clean_footer_left:
+                footer_columns.append(
+                    {
+                        "tag": "column",
+                        "width": "weighted",
+                        "weight": 1,
+                        "vertical_align": "center",
+                        "elements": [
+                            {
+                                "tag": "markdown",
+                                "content": f"<font color='grey'>{clean_footer_left}</font>",
+                            }
+                        ],
+                    }
+                )
+            if clean_footer_right:
+                footer_columns.append(
+                    {
+                        "tag": "column",
+                        "width": "auto",
+                        "vertical_align": "center",
+                        "elements": [
+                            {
+                                "tag": "markdown",
+                                "text_align": "right",
+                                "content": f"<font color='grey'>{clean_footer_right}</font>",
+                            }
+                        ],
+                    }
+                )
+            elements.append(
+                {
+                    "tag": "column_set",
+                    "flex_mode": "none",
+                    "horizontal_spacing": "8px",
+                    "columns": footer_columns,
+                }
+            )
+        if show_detail:
+            elements.append(
+                {
+                    "tag": "button",
+                    "text": {"tag": "plain_text", "content": detail_button_text},
+                    "type": "default",
+                    "behaviors": [{"type": "open_url", "default_url": detail_url}],
+                }
+            )
+
+    header: dict = {
+        "title": {"tag": "plain_text", "content": title},
+        "template": template or "blue",
+    }
+    clean_subtitle = str(subtitle or "").strip()
+    if clean_subtitle:
+        header["subtitle"] = {"tag": "plain_text", "content": clean_subtitle}
+    clean_icon_token = str(icon_token or "").strip()
+    if clean_icon_token:
+        header["icon"] = {"tag": "standard_icon", "token": clean_icon_token}
+    clean_status_tag = str(status_tag or "").strip()
+    if clean_status_tag:
+        header["text_tag_list"] = [
+            {
+                "tag": "text_tag",
+                "text": {"tag": "plain_text", "content": clean_status_tag},
+                "color": str(status_tag_color or template or "blue").strip(),
+            }
+        ]
+
+    card_config: dict = {"update_multi": True, "width_mode": "fill"}
+    clean_summary = str(summary or "").strip()
+    if clean_summary:
+        card_config["summary"] = {"content": clean_summary}
+
     return {
         "schema": "2.0",
-        "config": {"update_multi": True, "width_mode": "fill"},
-        "header": {
-            "title": {"tag": "plain_text", "content": title},
-            "template": template or "blue",
-        },
+        "config": card_config,
+        "header": header,
         "body": {"elements": elements},
     }
 

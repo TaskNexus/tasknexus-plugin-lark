@@ -25,7 +25,7 @@ from .config_schema import (
 class FeishuPlugin(TaskNexusPlugin):
     plugin_id = PLUGIN_ID
     name = "飞书集成"
-    version = "2.0.0"
+    version = "2.1.0"
     description = (
         "提供飞书/Lark 多域名与项目级凭证覆盖、扫码与 OAuth 令牌自动刷新、"
         "第三方账号环境变量注入、群聊与通讯录参数控件、Card 2.0 表单直批与话题加急通知、"
@@ -239,6 +239,11 @@ class FeishuPlugin(TaskNexusPlugin):
         from .notifications import dispatch_task_terminal_feishu_notification
 
         dispatch_task_terminal_feishu_notification(task, final_status)
+
+    def send_test_task_notification(self, user, project, payload: dict) -> dict:
+        from .notifications import send_test_feishu_notification
+
+        return send_test_feishu_notification(user, project, payload)
 
     def on_task_manual_intervention(self, task, failed_node_id: str) -> None:
         from .notifications import dispatch_manual_intervention_feishu_notification

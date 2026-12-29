@@ -24,6 +24,7 @@ from .feishu_api import (
     send_urgent_notification,
     upload_feishu_file,
 )
+from .notifications import prepare_links_with_feishu_qrcodes
 from .oauth import resolve_user_open_id
 
 
@@ -110,12 +111,28 @@ def build_feishu_mcp_tools() -> list[PluginMcpTool]:
         reply_to_message_id = str(arguments.get("reply_to_message_id") or "").strip()
         urgent_type = str(arguments.get("urgent_type") or URGENT_MODE_NONE).strip().lower()
         urgent_open_ids = arguments.get("urgent_open_ids") or []
+        raw_links = arguments.get("links") or []
+        prepared_links = (
+            prepare_links_with_feishu_qrcodes(raw_links, project=project)
+            if raw_links
+            else []
+        )
 
         card = build_markdown_card(
             title=title,
             content=content,
             template=template,
             detail_url=detail_url,
+            subtitle=str(arguments.get("subtitle") or "").strip(),
+            status_tag=str(arguments.get("status_tag") or "").strip(),
+            status_tag_color=str(arguments.get("status_tag_color") or "").strip(),
+            icon_token=str(arguments.get("icon_token") or "").strip(),
+            summary=str(arguments.get("summary") or "").strip(),
+            links=prepared_links,
+            error_summary=str(arguments.get("error_summary") or "").strip(),
+            footer_left=str(arguments.get("footer_left") or "").strip(),
+            footer_right=str(arguments.get("footer_right") or "").strip(),
+            include_detail_button=arguments.get("include_detail_button", True) is not False,
         )
         if reply_to_message_id:
             sent = reply_interactive_card(
@@ -229,9 +246,33 @@ def build_feishu_mcp_tools() -> list[PluginMcpTool]:
                     "receive_id_type": {"type": "string", "enum": ["open_id", "chat_id"]},
                     "receive_id": {"type": "string"},
                     "title": {"type": "string"},
+                    "subtitle": {"type": "string"},
+                    "status_tag": {"type": "string"},
+                    "status_tag_color": {"type": "string"},
+                    "icon_token": {"type": "string"},
+                    "summary": {"type": "string"},
                     "content": {"type": "string"},
                     "template": {"type": "string"},
                     "detail_url": {"type": "string"},
+                    "include_detail_button": {"type": "boolean"},
+                    "error_summary": {"type": "string"},
+                    "footer_left": {"type": "string"},
+                    "footer_right": {"type": "string"},
+                    "links": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "required": ["url"],
+                            "properties": {
+                                "label": {"type": "string"},
+                                "subtitle": {"type": "string"},
+                                "url": {"type": "string"},
+                                "show_qrcode": {"type": "boolean"},
+                                "qrcode_caption": {"type": "string"},
+                            },
+                            "additionalProperties": False,
+                        },
+                    },
                     "reply_to_message_id": {"type": "string"},
                     "urgent_type": {"type": "string", "enum": ["none", "app", "sms", "phone"]},
                     "urgent_open_ids": {"type": "array", "items": {"type": "string"}},

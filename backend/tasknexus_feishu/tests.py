@@ -35,6 +35,7 @@ from .config_schema import (
 )
 from .feishu_api import (
     FeishuApiError,
+    build_markdown_card,
     fetch_visible_feishu_chats,
     resolve_open_ids_by_emails,
     upload_feishu_file,
@@ -45,7 +46,9 @@ from .notifications import (
     _collect_feishu_targets,
     _deliver_cards,
     build_manual_intervention_card,
+    build_terminal_notification_card,
     build_waiting_approval_card,
+    prepare_links_with_feishu_qrcodes,
 )
 from .oauth import (
     build_feishu_auth_environment,
@@ -632,6 +635,179 @@ class FeishuNotificationsCallbacksAndEventsTests(TestCase):
         self.assertEqual(len(tools), 7)
         status_out = tools["feishu_get_status"].handler(self.owner, {})
         self.assertTrue(status_out["configured"])
+
+    def _assert_no_column_corner_radius(self, node):
+        if isinstance(node, dict):
+            if node.get("tag") in {"column", "column_set"}:
+                self.assertNotIn("corner_radius", node)
+            for value in node.values():
+                self._assert_no_column_corner_radius(value)
+        elif isinstance(node, list):
+            for item in node:
+                self._assert_no_column_corner_radius(item)
+
+    def test_terminal_card_single_qr_hero_multi_qr_grid_fallback_and_test_send(self):
+        hero_card = build_markdown_card(
+            title="客户端 - 内网",
+            subtitle="宝石特攻队 · 任务 #4821",
+            status_tag="执行完成",
+            status_tag_color="green",
+            icon_token="done_outlined",
+            summary="客户端 - 内网 · 执行完成",
+            content="**构建分支**：`release/2.6`",
+            template="green",
+            links=[
+                {
+                    "label": "下载安装包 →",
+                    "subtitle": "gem-v2.6.0.apk",
+                    "url": "https://cdn.example.com/gem-v2.6.0.apk",
+                    "show_qrcode": True,
+                    "img_key": "img_hero_1",
+                    "qrcode_caption": "扫码直接安装",
+                }
+            ],
+            detail_url="https://wf.example.com/tasks/4821",
+            footer_left="触发人：Owner · 耗时 3m 42s",
+            footer_right="2026-12-29 10:00:00",
+        )
+        self._assert_no_column_corner_radius(hero_card)
+        self.assertEqual(hero_card["header"]["subtitle"]["content"], "宝石特攻队 · 任务 #4821")
+        self.assertEqual(hero_card["header"]["text_tag_list"][0]["text"]["content"], "执行完成")
+        self.assertEqual(hero_card["body"]["elements"][0]["tag"], "column_set")
+        self.assertEqual(hero_card["body"]["elements"][0]["columns"][0]["background_style"], "blue-50")
+        self.assertEqual(hero_card["body"]["elements"][0]["columns"][1]["elements"][0]["img_key"], "img_hero_1")
+
+        multi_links = [
+            {
+                "label": f"渠道 {idx}",
+                "subtitle": f"pkg-{idx}.apk",
+                "url": f"https://cdn.example.com/pkg-{idx}.apk",
+                "show_qrcode": True,
+                "img_key": f"img_qr_{idx}",
+            }
+            for idx in range(1, 8)
+        ]
+        grid_card = build_markdown_card(
+            title="多渠道打包",
+            content="**渠道数**：7",
+            template="green",
+            links=multi_links,
+            error_summary="Gradle error trace",
+        )
+        self._assert_no_column_corner_radius(grid_card)
+        column_sets = [el for el in grid_card["body"]["elements"] if el.get("tag") == "column_set"]
+        self.assertEqual(len(column_sets), 2)
+        self.assertEqual(column_sets[0]["flex_mode"], "trisect")
+        self.assertEqual(len(column_sets[0]["columns"]), 3)
+        self.assertEqual(len(column_sets[1]["columns"]), 3)
+        markdown_texts = [el["content"] for el in grid_card["body"]["elements"] if el.get("tag") == "markdown"]
+        self.assertTrue(any("渠道 7" in text for text in markdown_texts))
+        self.assertTrue(any(el.get("tag") == "collapsible_panel" for el in grid_card["body"]["elements"]))
+
+        with (
+            patch("tasknexus_feishu.notifications.generate_qrcode_png_bytes", return_value=b"png-bytes"),
+            patch(
+                "tasknexus_feishu.notifications.upload_feishu_image",
+                side_effect=["img_ok_1", FeishuApiError("upload boom")],
+            ) as upload_mock,
+        ):
+            prepared = prepare_links_with_feishu_qrcodes(
+                [
+                    {"label": "包1", "url": "https://cdn.example.com/1.apk", "show_qrcode": True},
+                    {"label": "包1重复", "url": "https://cdn.example.com/1.apk", "show_qrcode": True},
+                    {"label": "包2失败降级", "url": "https://cdn.example.com/2.apk", "show_qrcode": True},
+                ],
+                access_token="tok_1",
+                credentials=get_feishu_runtime_credentials(),
+            )
+            self.assertEqual(upload_mock.call_count, 2)
+            self.assertEqual(prepared[0]["img_key"], "img_ok_1")
+            self.assertEqual(prepared[1]["img_key"], "img_ok_1")
+            self.assertFalse(prepared[2]["show_qrcode"])
+
+        plugin = FeishuPlugin()
+        with (
+            patch("tasknexus_feishu.notifications.require_tenant_access_token", return_value="tok_test"),
+            patch("tasknexus_feishu.notifications.generate_qrcode_png_bytes", return_value=b"png-bytes"),
+            patch("tasknexus_feishu.notifications.upload_feishu_image", return_value="img_test_qr"),
+            patch(
+                "tasknexus_feishu.notifications.send_interactive_card",
+                return_value={"message_id": "om_test_1"},
+            ) as send_card_mock,
+        ):
+            result = plugin.send_test_task_notification(
+                self.owner,
+                self.project,
+                {
+                    "task_id": self.task.id,
+                    "card_title": "客户端 - 内网",
+                    "card_subtitle": "GameProj · 任务 #1",
+                    "status_tag": "执行完成",
+                    "card_color": "green",
+                    "message": "**分支**：`release/2.6`",
+                    "links": [
+                        {
+                            "label": "下载安装包 →",
+                            "subtitle": "gem.apk",
+                            "url": "https://cdn.example.com/gem.apk",
+                            "show_qrcode": True,
+                        }
+                    ],
+                },
+            )
+            self.assertTrue(result["ok"])
+            self.assertEqual(result["message_id"], "om_test_1")
+            sent_card = send_card_mock.call_args.args[2]
+            self.assertIn("【预览测试】", sent_card["config"]["summary"]["content"])
+            self._assert_no_column_corner_radius(sent_card)
+
+        unbound_result = plugin.send_test_task_notification(
+            self.member,
+            self.project,
+            {"card_title": "测试", "message": "ok"},
+        )
+        self.assertFalse(unbound_result["ok"])
+        self.assertIn("尚未绑定飞书", unbound_result["detail"])
+
+        terminal_card = build_terminal_notification_card(
+            {"card_title": "构建失败", "status_tag": "执行失败", "card_color": "red", "message": "失败", "error_summary": "boom"},
+            detail_url="https://wf.example.com/tasks/1",
+        )
+        self._assert_no_column_corner_radius(terminal_card)
+
+        tools = {tool.name: tool for tool in build_feishu_mcp_tools()}
+        with (
+            patch("tasknexus_feishu.notifications.require_tenant_access_token", return_value="tok_mcp"),
+            patch("tasknexus_feishu.notifications.generate_qrcode_png_bytes", return_value=b"png-bytes"),
+            patch("tasknexus_feishu.notifications.upload_feishu_image", return_value="img_mcp_qr"),
+            patch(
+                "tasknexus_feishu.mcp_tools.send_interactive_card",
+                return_value={"message_id": "om_mcp_1"},
+            ) as mcp_send_mock,
+        ):
+            mcp_out = tools["feishu_send_card"].handler(
+                self.owner,
+                {
+                    "receive_id_type": "open_id",
+                    "receive_id": "ou_owner_ev",
+                    "title": "客户端 - 内网",
+                    "subtitle": "GameProj · 任务 #99",
+                    "status_tag": "执行完成",
+                    "content": "**分支**：`main`",
+                    "template": "green",
+                    "links": [
+                        {
+                            "label": "下载安装包 →",
+                            "url": "https://cdn.example.com/app.apk",
+                            "show_qrcode": True,
+                        }
+                    ],
+                },
+            )
+            self.assertTrue(mcp_out["sent"])
+            self.assertEqual(mcp_out["message_id"], "om_mcp_1")
+            mcp_card = mcp_send_mock.call_args.args[2]
+            self.assertEqual(mcp_card["body"]["elements"][0]["tag"], "column_set")
 
 
 class FeishuViewsTests(APITestCase):

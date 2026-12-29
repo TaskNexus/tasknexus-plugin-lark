@@ -7,6 +7,7 @@ from django.core.cache import cache
 from plugin_system.sdk.tasks import (
     build_manual_intervention_payload,
     build_task_notification_payload,
+    generate_qrcode_png_bytes,
     get_failed_node_error_summary,
     get_task_node_intervention_capabilities,
 )
@@ -21,6 +22,7 @@ from .config_schema import (
     resolve_effective_site_url,
 )
 from .feishu_api import (
+    MAX_CARD_QRCODE_LINKS,
     build_markdown_card,
     reply_interactive_card,
     require_tenant_access_token,
@@ -28,7 +30,9 @@ from .feishu_api import (
     send_custom_webhook_card,
     send_interactive_card,
     send_urgent_notification,
+    upload_feishu_image,
 )
+from .oauth import resolve_user_open_id
 
 logger = logging.getLogger("django")
 User = get_user_model()
@@ -452,6 +456,125 @@ def _spawn_delivery(**kwargs) -> None:
     thread.start()
 
 
+def prepare_links_with_feishu_qrcodes(
+    links: list[dict] | None,
+    *,
+    access_token: str | None = None,
+    project=None,
+    credentials: dict | None = None,
+) -> list[dict]:
+    if not links:
+        return []
+    prepared: list[dict] = []
+    uploaded_by_url: dict[str, str] = {}
+    qr_uploaded_count = 0
+    resolved_token = access_token
+
+    for raw_link in links:
+        if not isinstance(raw_link, dict):
+            continue
+        url = str(raw_link.get("url") or "").strip()
+        if not url:
+            continue
+        item = dict(raw_link)
+        item["url"] = url
+        want_qr = bool(item.get("show_qrcode"))
+        if want_qr and qr_uploaded_count < MAX_CARD_QRCODE_LINKS:
+            img_key = str(item.get("img_key") or "").strip()
+            if not img_key:
+                cached_key = uploaded_by_url.get(url)
+                if cached_key is not None:
+                    img_key = cached_key
+                else:
+                    try:
+                        if not resolved_token:
+                            resolved_token = require_tenant_access_token(
+                                project=project,
+                                credentials=credentials,
+                            )
+                        png_bytes = generate_qrcode_png_bytes(url)
+                        img_key = upload_feishu_image(
+                            png_bytes,
+                            filename="qrcode.png",
+                            access_token=resolved_token,
+                            project=project,
+                            credentials=credentials,
+                        )
+                        uploaded_by_url[url] = img_key
+                    except Exception as exc:
+                        logger.warning(
+                            "生成或上传飞书包体二维码失败，降级为文字链接（%s）：%s",
+                            url,
+                            exc,
+                        )
+                        uploaded_by_url[url] = ""
+                        img_key = ""
+            if img_key:
+                item["img_key"] = img_key
+                item["show_qrcode"] = True
+                qr_uploaded_count += 1
+            else:
+                item["show_qrcode"] = False
+        else:
+            item["show_qrcode"] = False
+        prepared.append(item)
+
+    return prepared
+
+
+def build_terminal_notification_card(
+    payload: dict,
+    *,
+    detail_url: str = "",
+    links: list[dict] | None = None,
+    is_test: bool = False,
+) -> dict:
+    card_title = str(payload.get("card_title") or payload.get("title") or "TaskNexus 通知").strip()
+    card_subtitle = str(payload.get("card_subtitle") or "").strip()
+    status_tag = str(payload.get("status_tag") or "").strip()
+    status_tag_color = str(payload.get("status_tag_color") or "").strip()
+    icon_token = str(payload.get("icon_token") or "").strip()
+    card_color = str(payload.get("card_color") or "blue").strip()
+    message = str(payload.get("message") or "").strip()
+    error_summary = str(payload.get("error_summary") or "").strip()
+    include_detail_button = payload.get("include_detail_button", True) is not False
+
+    summary_parts = [part for part in (card_title, status_tag) if part]
+    summary_text = " · ".join(summary_parts)
+    if is_test and summary_text:
+        summary_text = f"【预览测试】{summary_text}"
+
+    creator_username = str(payload.get("creator_username") or "").strip()
+    duration = str(payload.get("duration") or "").strip()
+    started_at = str(payload.get("started_at") or "").strip()
+
+    footer_left_parts: list[str] = []
+    if is_test:
+        footer_left_parts.append("预览测试")
+    if creator_username:
+        footer_left_parts.append(f"触发人：{creator_username}")
+    if duration:
+        footer_left_parts.append(f"耗时 {duration}")
+    footer_left = " · ".join(footer_left_parts)
+
+    return build_markdown_card(
+        title=card_title,
+        content=message,
+        template=card_color,
+        detail_url=detail_url,
+        subtitle=card_subtitle,
+        status_tag=status_tag,
+        status_tag_color=status_tag_color,
+        icon_token=icon_token,
+        summary=summary_text,
+        links=links if links is not None else payload.get("links") or [],
+        error_summary=error_summary,
+        footer_left=footer_left,
+        footer_right=started_at,
+        include_detail_button=include_detail_button,
+    )
+
+
 def dispatch_task_terminal_feishu_notification(task, final_status: str) -> None:
     targets = _collect_feishu_targets(task)
     if not targets["open_ids"] and not targets["chat_ids"] and not (
@@ -460,20 +583,73 @@ def dispatch_task_terminal_feishu_notification(task, final_status: str) -> None:
         return
     payload = build_task_notification_payload(task, final_status)
     detail_url = _task_detail_url(payload["task_id"], targets["credentials"])
-    card = build_markdown_card(
-        title=payload["title"],
-        content=payload["message"],
-        template=payload["card_color"],
-        detail_url=detail_url,
-    )
     should_urgent = str(final_status or "").strip().upper() == "FAILED"
-    _spawn_delivery(
-        task_id=payload["task_id"],
-        card=card,
-        webhook_card=card,
-        targets=targets,
-        should_urgent=should_urgent,
+
+    def _build_and_deliver() -> None:
+        raw_links = payload.get("links") or []
+        prepared_links = raw_links
+        if any(isinstance(item, dict) and item.get("show_qrcode") for item in raw_links):
+            prepared_links = prepare_links_with_feishu_qrcodes(
+                raw_links,
+                credentials=targets["credentials"],
+            )
+        card = build_terminal_notification_card(
+            payload,
+            detail_url=detail_url,
+            links=prepared_links,
+            is_test=False,
+        )
+        _deliver_cards(
+            task_id=payload["task_id"],
+            card=card,
+            webhook_card=card,
+            targets=targets,
+            should_urgent=should_urgent,
+        )
+
+    thread = threading.Thread(target=_build_and_deliver, daemon=True)
+    thread.start()
+
+
+def send_test_feishu_notification(user, project, payload: dict) -> dict:
+    credentials = resolve_effective_feishu_credentials(project)
+    if not credentials.get("app_id") or not credentials.get("app_secret"):
+        return {
+            "ok": False,
+            "detail": "飞书应用凭证尚未配置，请先在飞书插件配置页完成配置。",
+        }
+    open_id = resolve_user_open_id(user, project=project)
+    if not open_id:
+        return {
+            "ok": False,
+            "detail": "当前账号尚未绑定飞书且未能通过邮箱匹配，请先在个人设置绑定飞书账号。",
+        }
+    access_token = require_tenant_access_token(credentials=credentials)
+    prepared_links = prepare_links_with_feishu_qrcodes(
+        payload.get("links") or [],
+        access_token=access_token,
+        credentials=credentials,
     )
+    task_id = payload.get("task_id")
+    detail_url = _task_detail_url(int(task_id), credentials) if task_id else ""
+    card = build_terminal_notification_card(
+        payload,
+        detail_url=detail_url,
+        links=prepared_links,
+        is_test=True,
+    )
+    sent = send_interactive_card(
+        "open_id",
+        open_id,
+        card,
+        access_token=access_token,
+        credentials=credentials,
+    )
+    return {
+        "ok": True,
+        "message_id": str(sent.get("message_id") or "").strip(),
+        "open_id": open_id,
+    }
 
 
 def dispatch_manual_intervention_feishu_notification(task, failed_node_id: str) -> None:
