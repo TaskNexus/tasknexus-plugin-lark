@@ -1,11 +1,12 @@
 {
   "id": "feishu",
   "name": "飞书集成",
-  "version": "2.2.2",
+  "version": "2.2.3",
   "description": "提供飞书/Lark 多域名与项目级凭证覆盖、扫码与 OAuth 令牌自动刷新、第三方账号环境变量注入、群聊与通讯录参数控件、Card 2.0 表单直批与话题加急通知、链接预览与 ChatOps、文件推送、官方审批 V4、独立托管长连接网关、跨插件服务与 MCP 工具。",
   "author": "TaskNexus",
   "homepage": "https://github.com/TaskNexus/tasknexus-plugin-lark",
   "icon": "_assets/icon.svg",
+  "icon_dark": "_assets/icon_dark.svg",
   "category": "collaboration",
   "tags": [
     "lark",
@@ -16,6 +17,7 @@
   ],
   "min_platform_version": "1.0.0",
   "sdk_version": "^2.13.0",
+  "runtime": "http_worker",
   "backend": {
     "entry": "tasknexus_feishu.plugin:FeishuPlugin",
     "app_label": "feishu",
@@ -30,105 +32,680 @@
     ],
     "public": true
   },
+  "permissions": {
+    "feishu.view": "REPORTER",
+    "feishu.oauth.bind": "REPORTER",
+    "feishu.directory.read": "REPORTER",
+    "feishu.message.send": "DEVELOPER",
+    "feishu.approval.manage": "DEVELOPER",
+    "feishu.config.manage": "MAINTAINER"
+  },
+  "permission_groups": [
+    {
+      "key": "feishu",
+      "label_zh": "飞书集成",
+      "label_en": "Feishu Integration",
+      "permissions": [
+        {
+          "key": "feishu.view",
+          "label_zh": "查看飞书集成与网关状态",
+          "label_en": "View Feishu integration and gateway status",
+          "default_role": "REPORTER"
+        },
+        {
+          "key": "feishu.oauth.bind",
+          "label_zh": "绑定个人飞书账号",
+          "label_en": "Bind personal Feishu account",
+          "default_role": "REPORTER"
+        },
+        {
+          "key": "feishu.directory.read",
+          "label_zh": "查询飞书通讯录与群聊列表",
+          "label_en": "Read Feishu directory users and group chats",
+          "default_role": "REPORTER"
+        },
+        {
+          "key": "feishu.message.send",
+          "label_zh": "发送飞书卡片与文件消息",
+          "label_en": "Send Feishu cards and files",
+          "default_role": "DEVELOPER"
+        },
+        {
+          "key": "feishu.approval.manage",
+          "label_zh": "查询与发起飞书审批实例",
+          "label_en": "Query and create Feishu approval instances",
+          "default_role": "DEVELOPER"
+        },
+        {
+          "key": "feishu.config.manage",
+          "label_zh": "管理飞书全局/项目配置与连接诊断",
+          "label_en": "Manage Feishu configuration and diagnostics",
+          "default_role": "MAINTAINER"
+        }
+      ]
+    }
+  ],
   "services": [
     "feishu.messaging",
     "feishu.oauth",
     "feishu.approval",
     "feishu.docs"
   ],
-  "icon_dark": "_assets/icon_dark.svg",
-  "runtime": "http_worker",
+  "third_party_account_providers": [
+    {
+      "key": "feishu",
+      "label_zh": "飞书账号",
+      "label_en": "Feishu account",
+      "env_vars": [
+        "AUTH_FEISHU_OPEN_ID",
+        "AUTH_FEISHU_UNION_ID",
+        "AUTH_FEISHU_NAME",
+        "AUTH_FEISHU_ACCESS_TOKEN",
+        "AUTH_FEISHU_TOKEN_TYPE",
+        "AUTH_FEISHU_SCOPE",
+        "AUTH_FEISHU_EXPIRES_AT",
+        "AUTH_FEISHU_DOMAIN",
+        "FEISHU_BASE_URL"
+      ],
+      "unconfigured_message": "当前尚未配置飞书应用 OAuth 凭证，请联系管理员在飞书插件配置页完成设置。",
+      "unbound_message": "当前工作流需要飞书账号授权，请先在个人设置绑定对应的飞书账号。"
+    }
+  ],
+  "param_control_types": [
+    {
+      "key": "feishu_open_id",
+      "supported_value_types": [
+        "string"
+      ],
+      "multi_value_default": true,
+      "label_zh": "飞书成员（多选）",
+      "label_en": "Feishu members (Multi)"
+    },
+    {
+      "key": "feishu_user",
+      "supported_value_types": [
+        "string"
+      ],
+      "multi_value_default": false,
+      "label_zh": "飞书成员（单选）",
+      "label_en": "Feishu member (Single)"
+    },
+    {
+      "key": "feishu_chat_id",
+      "supported_value_types": [
+        "string"
+      ],
+      "multi_value_default": false,
+      "label_zh": "飞书群聊（单选）",
+      "label_en": "Feishu group chat (Single)"
+    },
+    {
+      "key": "feishu_chat_ids",
+      "supported_value_types": [
+        "string"
+      ],
+      "multi_value_default": true,
+      "label_zh": "飞书群聊（多选）",
+      "label_en": "Feishu group chats (Multi)"
+    }
+  ],
+  "workflow_spec_docs": [
+    {
+      "title": "Feishu / Lark Integration",
+      "order": 40,
+      "markdown": "Capabilities provided by the `feishu` plugin:\n- Parameter controls: `feishu_open_id` (multi member), `feishu_user` (single member), `feishu_chat_id` (single group chat), `feishu_chat_ids` (multi group chats).\n- Third-party account (`feishu`): automatically injects `AUTH_FEISHU_OPEN_ID`, `AUTH_FEISHU_UNION_ID`, `AUTH_FEISHU_ACCESS_TOKEN`, `AUTH_FEISHU_DOMAIN`, and `FEISHU_BASE_URL`.\n- Interactive approvals: built-in `manual_approval` gates and failed nodes automatically push Card 2.0 action cards with permission-checked callbacks, thread aggregation, and optional urgent buzz."
+    }
+  ],
   "api_mounts": [
     "/api/auth/feishu",
     "/api/feishu"
+  ],
+  "anonymous_routes": [
+    "/api/feishu/login-status",
+    "/api/auth/feishu/login_url",
+    "/api/auth/feishu/qr_login_url",
+    "/api/auth/feishu/callback",
+    "/api/feishu/card-callback",
+    "/api/feishu/events",
+    "/api/feishu/internal/ws-apps",
+    "/api/feishu/internal/ws-event"
   ],
   "components": [
     {
       "code": "feishu_send_card",
       "name": "发送飞书交互卡片",
       "category": "协作",
-      "version": "2.2.2",
-      "description": "向飞书群聊或个人发送 Card 2.0 消息卡片"
+      "version": "2.2.3",
+      "description": "向飞书群聊或个人发送 Card 2.0 消息卡片",
+      "inputs_schema": {
+        "type": "object",
+        "required": [
+          "receive_id",
+          "content"
+        ],
+        "properties": {
+          "project_id": {
+            "type": "integer",
+            "description": "TaskNexus 项目 ID（可选）"
+          },
+          "receive_id_type": {
+            "type": "string",
+            "enum": [
+              "chat_id",
+              "open_id",
+              "user_id",
+              "union_id",
+              "email"
+            ],
+            "default": "chat_id",
+            "description": "接收方 ID 类型"
+          },
+          "receive_id": {
+            "type": "string",
+            "description": "接收方 chat_id 或 open_id"
+          },
+          "title": {
+            "type": "string",
+            "description": "卡片标题"
+          },
+          "subtitle": {
+            "type": "string",
+            "description": "卡片副标题"
+          },
+          "content": {
+            "type": "string",
+            "description": "卡片正文 Markdown"
+          },
+          "card_color": {
+            "type": "string",
+            "description": "标题色值（blue/green/orange/red/grey/purple/indigo/turquoise）"
+          },
+          "template": {
+            "type": "string",
+            "description": "卡片模板色值（与 card_color 等效）"
+          },
+          "detail_url": {
+            "type": "string",
+            "description": "详情跳转链接"
+          },
+          "links": {
+            "type": "array",
+            "description": "附加链接或二维码列表",
+            "items": {
+              "type": "object",
+              "required": [
+                "url"
+              ],
+              "properties": {
+                "label": {
+                  "type": "string"
+                },
+                "subtitle": {
+                  "type": "string"
+                },
+                "url": {
+                  "type": "string"
+                },
+                "show_qrcode": {
+                  "type": "boolean"
+                },
+                "qrcode_caption": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "buttons": {
+            "type": "array",
+            "description": "附加链接按钮列表",
+            "items": {
+              "type": "object",
+              "properties": {
+                "text": {
+                  "type": "string"
+                },
+                "url": {
+                  "type": "string"
+                },
+                "type": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "reply_to_message_id": {
+            "type": "string",
+            "description": "可选：回复至指定消息 ID 话题"
+          },
+          "urgent_type": {
+            "type": "string",
+            "enum": [
+              "none",
+              "app",
+              "sms",
+              "phone"
+            ],
+            "default": "none",
+            "description": "可选：加急提醒方式"
+          },
+          "urgent_open_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "加急提醒接收人 open_id 列表"
+          }
+        }
+      },
+      "outputs_schema": {
+        "type": "object",
+        "properties": {
+          "sent": {
+            "type": "boolean"
+          },
+          "message_id": {
+            "type": "string"
+          },
+          "urgent_sent": {
+            "type": "boolean"
+          }
+        }
+      }
     },
     {
       "code": "feishu_send_file",
       "name": "发送飞书文件",
       "category": "协作",
-      "version": "2.2.2",
-      "description": "上传并向飞书会话发送文件附件"
+      "version": "2.2.3",
+      "description": "上传并向飞书会话发送文件附件",
+      "inputs_schema": {
+        "type": "object",
+        "required": [
+          "receive_id"
+        ],
+        "properties": {
+          "project_id": {
+            "type": "integer",
+            "description": "TaskNexus 项目 ID（可选）"
+          },
+          "receive_id_type": {
+            "type": "string",
+            "enum": [
+              "chat_id",
+              "open_id"
+            ],
+            "default": "chat_id",
+            "description": "接收方 ID 类型"
+          },
+          "receive_id": {
+            "type": "string",
+            "description": "接收方 chat_id 或 open_id"
+          },
+          "filename": {
+            "type": "string",
+            "description": "文件名"
+          },
+          "file_type": {
+            "type": "string",
+            "enum": [
+              "opus",
+              "mp4",
+              "pdf",
+              "doc",
+              "xls",
+              "ppt",
+              "stream"
+            ],
+            "description": "飞书文件类型（可选，默认按扩展名推断）"
+          },
+          "file_path": {
+            "type": "string",
+            "description": "本地文件路径（与 content_text/content_base64 三选一）"
+          },
+          "content_text": {
+            "type": "string",
+            "description": "文本文件内容"
+          },
+          "content_base64": {
+            "type": "string",
+            "description": "Base64 编码文件内容"
+          }
+        }
+      },
+      "outputs_schema": {
+        "type": "object",
+        "properties": {
+          "sent": {
+            "type": "boolean"
+          },
+          "file_key": {
+            "type": "string"
+          },
+          "message_id": {
+            "type": "string"
+          }
+        }
+      }
     },
     {
       "code": "feishu_create_approval",
       "name": "发起飞书审批",
       "category": "协作",
-      "version": "2.2.2",
-      "description": "发起飞书审批实例并在完成后回调唤醒工作流"
+      "version": "2.2.3",
+      "description": "发起飞书审批实例并在完成后回调唤醒工作流",
+      "inputs_schema": {
+        "type": "object",
+        "required": [
+          "approval_code"
+        ],
+        "properties": {
+          "project_id": {
+            "type": "integer",
+            "description": "TaskNexus 项目 ID（可选）"
+          },
+          "approval_code": {
+            "type": "string",
+            "description": "飞书审批定义编码"
+          },
+          "open_id": {
+            "type": "string",
+            "description": "审批发起人 open_id"
+          },
+          "applicant_id": {
+            "type": "string",
+            "description": "审批发起人 open_id（兼容字段）"
+          },
+          "form": {
+            "type": [
+              "array",
+              "string"
+            ],
+            "description": "审批表单控件值数组或 JSON 字符串"
+          },
+          "node_approver_open_id_list": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            },
+            "description": "可选：指定节点审批人 open_id 列表"
+          },
+          "uuid": {
+            "type": "string",
+            "description": "可选：幂等键"
+          }
+        }
+      },
+      "outputs_schema": {
+        "type": "object",
+        "properties": {
+          "approval_code": {
+            "type": "string"
+          },
+          "instance_code": {
+            "type": "string"
+          }
+        }
+      }
     }
   ],
   "mcp_tools": [
     {
       "name": "feishu_get_status",
-      "description": "查询飞书集成与长连接网关健康状态",
+      "description": "Check Feishu/Lark integration configuration status and WebSocket long-connection worker health.",
       "input_schema": {
-        "type": "object"
+        "type": "object",
+        "properties": {
+          "project_id": {
+            "type": "integer"
+          }
+        },
+        "additionalProperties": false
       }
     },
     {
       "name": "feishu_list_chats",
-      "description": "列出机器人所在的飞书群聊",
+      "description": "List Feishu/Lark group chats that the bot has joined.",
       "input_schema": {
-        "type": "object"
+        "type": "object",
+        "properties": {
+          "project_id": {
+            "type": "integer"
+          },
+          "keyword": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
       }
     },
     {
       "name": "feishu_list_users",
-      "description": "查询飞书可见用户列表",
+      "description": "List Feishu/Lark users from bound accounts and visible directory.",
       "input_schema": {
-        "type": "object"
+        "type": "object",
+        "properties": {
+          "project_id": {
+            "type": "integer"
+          },
+          "keyword": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
       }
     },
     {
       "name": "feishu_send_card",
-      "description": "发送飞书消息卡片 2.0",
+      "description": "Send a Feishu/Lark Card 2.0 markdown notification to a user or group chat, optionally replying in thread or sending an urgent buzz.",
       "input_schema": {
         "type": "object",
         "required": [
+          "receive_id_type",
           "receive_id",
-          "title",
           "content"
-        ]
+        ],
+        "properties": {
+          "project_id": {
+            "type": "integer"
+          },
+          "receive_id_type": {
+            "type": "string",
+            "enum": [
+              "open_id",
+              "chat_id"
+            ]
+          },
+          "receive_id": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "subtitle": {
+            "type": "string"
+          },
+          "status_tag": {
+            "type": "string"
+          },
+          "status_tag_color": {
+            "type": "string"
+          },
+          "icon_token": {
+            "type": "string"
+          },
+          "summary": {
+            "type": "string"
+          },
+          "content": {
+            "type": "string"
+          },
+          "template": {
+            "type": "string"
+          },
+          "card_color": {
+            "type": "string"
+          },
+          "detail_url": {
+            "type": "string"
+          },
+          "include_detail_button": {
+            "type": "boolean"
+          },
+          "error_summary": {
+            "type": "string"
+          },
+          "footer_left": {
+            "type": "string"
+          },
+          "footer_right": {
+            "type": "string"
+          },
+          "links": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "url"
+              ],
+              "properties": {
+                "label": {
+                  "type": "string"
+                },
+                "subtitle": {
+                  "type": "string"
+                },
+                "url": {
+                  "type": "string"
+                },
+                "show_qrcode": {
+                  "type": "boolean"
+                },
+                "qrcode_caption": {
+                  "type": "string"
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "reply_to_message_id": {
+            "type": "string"
+          },
+          "urgent_type": {
+            "type": "string",
+            "enum": [
+              "none",
+              "app",
+              "sms",
+              "phone"
+            ]
+          },
+          "urgent_open_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "additionalProperties": false
       }
     },
     {
       "name": "feishu_send_file",
-      "description": "发送飞书文件",
+      "description": "Upload a text/log/report file (up to 30MB) and send it as a Feishu/Lark file message.",
       "input_schema": {
         "type": "object",
         "required": [
+          "receive_id_type",
           "receive_id",
-          "file_path"
-        ]
+          "filename"
+        ],
+        "properties": {
+          "project_id": {
+            "type": "integer"
+          },
+          "receive_id_type": {
+            "type": "string",
+            "enum": [
+              "open_id",
+              "chat_id"
+            ]
+          },
+          "receive_id": {
+            "type": "string"
+          },
+          "filename": {
+            "type": "string"
+          },
+          "file_type": {
+            "type": "string"
+          },
+          "file_path": {
+            "type": "string"
+          },
+          "content_text": {
+            "type": "string"
+          },
+          "content_base64": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
       }
     },
     {
       "name": "feishu_create_approval",
-      "description": "发起飞书审批实例",
+      "description": "Create a native Feishu Approval Center (approval/v4) instance.",
       "input_schema": {
         "type": "object",
         "required": [
-          "approval_code",
-          "applicant_id"
-        ]
+          "approval_code"
+        ],
+        "properties": {
+          "project_id": {
+            "type": "integer"
+          },
+          "approval_code": {
+            "type": "string"
+          },
+          "open_id": {
+            "type": "string"
+          },
+          "applicant_id": {
+            "type": "string"
+          },
+          "form": {
+            "type": [
+              "array",
+              "string"
+            ]
+          },
+          "node_approver_open_id_list": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          }
+        },
+        "additionalProperties": false
       }
     },
     {
       "name": "feishu_get_approval",
-      "description": "查询飞书审批实例状态",
+      "description": "Query status and timeline of a Feishu Approval Center (approval/v4) instance.",
       "input_schema": {
         "type": "object",
         "required": [
           "instance_code"
-        ]
+        ],
+        "properties": {
+          "project_id": {
+            "type": "integer"
+          },
+          "instance_code": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
       }
     }
   ],
@@ -142,14 +719,31 @@
       "replicas": 1,
       "binary": "bin/feishu-gateway",
       "args": [],
+      "auth": {
+        "mode": "bearer",
+        "token_env": "FEISHU_GATEWAY_TOKEN"
+      },
       "env": {
         "FEISHU_GATEWAY_BIND": "0.0.0.0:${PORT}",
         "TASKNEXUS_BACKEND_URL": "${HOST_INTERNAL_URL}"
+      },
+      "container": {
+        "image": "registry.cn-hangzhou.aliyuncs.com/tasknexus/feishu-gateway:2.0.0",
+        "resources": {
+          "cpu_request": "50m",
+          "cpu_limit": "500m",
+          "memory_request": "32Mi",
+          "memory_limit": "128Mi"
+        }
       }
     }
   ],
   "allowed_hosts": [
     "open.feishu.cn",
-    "open.larksuite.com"
+    "open.larksuite.com",
+    "accounts.feishu.cn",
+    "accounts.larksuite.com",
+    "passport.feishu.cn",
+    "passport.larksuite.com"
   ]
 }

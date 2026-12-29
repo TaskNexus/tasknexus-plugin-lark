@@ -1,11 +1,21 @@
+pub mod approval_v4;
+pub mod callbacks;
+pub mod config;
+pub mod docs_service;
+pub mod feishu_api;
+pub mod notifications;
+pub mod oauth;
+pub mod security;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path as StdPath, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration as StdDuration;
 
 use axum::{
     Json, Router,
-    extract::{Multipart, Path, Query, State},
+    body::Bytes,
+    extract::{DefaultBodyLimit, Multipart, Path, Query, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -14,32 +24,63 @@ use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD as BASE64_STANDARD, URL_SAFE_NO_PAD};
 use chrono::{DateTime, Duration, Utc};
 use dashmap::DashMap;
-use hmac::{Hmac, Mac};
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::Sha256;
 use sqlx::{PgPool, Row};
 use tower::Layer;
 use tower_http::cors::CorsLayer;
 use tower_http::normalize_path::{NormalizePath, NormalizePathLayer};
 use uuid::Uuid;
 
-pub const GATEWAY_SERVICE_NAME: &str = "gateway";
-pub const GATEWAY_DEFAULT_PORT: u16 = 8790;
+pub use config::{GATEWAY_DEFAULT_PORT, GATEWAY_SERVICE_NAME, PLUGIN_ID, api_base_for_domain};
 
-const PLUGIN_ID: &str = "feishu";
-const DOMAIN_FEISHU: &str = "feishu";
-const DOMAIN_LARK: &str = "lark";
-const DEFAULT_OAUTH_SCOPES: &str = "contact:user.base:readonly offline_access";
-const CALLBACK_MODE_LONG_CONNECTION: &str = "long_connection";
-const PROJECT_SCOPE_PREFIX: &str = "project:";
+use approval_v4::{
+    CreateApprovalInstanceRequest, cancel_approval_instance, create_approval_instance,
+    get_approval_definition, get_approval_instance, operate_approval_task,
+};
+use callbacks::dispatch_feishu_callback_or_event;
+use config::{
+    FeishuCredentials, URGENT_MODE_NONE, build_chat_applink, build_gateway_apps_payload,
+    is_effective_oauth_configured, list_long_connection_app_targets, load_gateway_service,
+    load_global_credentials, load_project_config, normalize_domain_checked,
+    parse_project_config, parse_project_id_from_scope, push_apps_to_gateway,
+    resolve_effective_credentials, resolve_endpoints_with_override,
+    serialize_global_config_with_secrets, serialize_project_config_with_secrets,
+    validate_and_split_global_config, validate_and_split_project_config,
+};
+use docs_service::{
+    fetch_document_content, get_document_blocks, get_document_raw_content, list_wiki_children,
+    list_wiki_spaces,
+};
+use feishu_api::{
+    MAX_FILE_UPLOAD_BYTES, MarkdownCardOptions, build_markdown_card, fetch_bot_info,
+    fetch_visible_chats_payload, fetch_visible_users_payload, reply_interactive_card,
+    resolve_open_ids_by_emails, send_custom_webhook_card, send_file_message, send_image_message,
+    send_interactive_card, send_text_message, send_urgent_notification, upload_feishu_file,
+    upload_feishu_image,
+};
+use notifications::{
+    handle_task_manual_intervention_hook, handle_task_terminal_hook,
+    handle_task_waiting_approval_hook, handle_task_waiting_interaction_hook,
+    handle_test_task_notify_hook, prepare_links_with_feishu_qrcodes,
+};
+use oauth::{
+    IdentityRow, UNBOUND_ACCOUNT_MESSAGE, UNCONFIGURED_OAUTH_MESSAGE,
+    build_feishu_auth_environment_map, build_token_extra, exchange_oauth_code,
+    extract_oauth_avatar_url, fetch_feishu_user_avatar_payload, fetch_oauth_user_info,
+    get_feishu_avatar_status_payload, get_feishu_user_credentials, load_user_identity,
+    resolve_user_open_id, serialize_feishu_binding, trigger_host_avatar_sync_if_empty,
+};
+use security::{
+    CallerContext, caller_user_id_optional, constant_time_equal, decrypt_feishu_payload,
+    extract_verification_token, is_owner_user, parse_and_verify_http_callback,
+    require_authenticated_caller, require_platform_config_edit, verify_gateway_internal_auth,
+    verify_project_role,
+};
+
 const BIND_STATE_TTL_SECONDS: i64 = 600;
-const CHATS_CACHE_TTL_SECONDS: i64 = 60;
-const USERS_CACHE_TTL_SECONDS: i64 = 120;
-
-type HmacSha256 = Hmac<Sha256>;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ApprovalCardRequest {
@@ -51,102 +92,10 @@ pub struct ApprovalCardRequest {
 }
 
 #[derive(Debug, Clone)]
-struct FeishuEndpoints {
-    ws_domain: &'static str,
-    open_base_url: &'static str,
-    authorize_url: &'static str,
-    qr_authorize_url: &'static str,
-    token_url: &'static str,
-    user_info_url: &'static str,
-    applink_host: &'static str,
-}
-
-#[derive(Debug, Clone)]
-struct FeishuCredentials {
-    domain: String,
-    app_id: String,
-    app_secret: String,
-    redirect_uri: String,
-    oauth_scopes: String,
-    login_enabled: bool,
-    callback_mode: String,
-    auto_match_email: bool,
-    source: String,
-    identity_scope: String,
-    endpoints: FeishuEndpoints,
-}
-
-#[derive(Debug, Clone)]
-struct FeishuProjectConfig {
-    override_credentials: bool,
-    domain: String,
-    app_id: String,
-    app_secret: String,
-    redirect_uri: String,
-    oauth_scopes: String,
-    callback_mode: String,
-    default_notify_enabled: bool,
-    default_notify_open_ids: Vec<String>,
-    default_notify_chat_ids: Vec<String>,
-    default_urgent_mode: String,
-    thread_aggregation_enabled: bool,
-    webhook_enabled: bool,
-    webhook_url: String,
-    webhook_secret: String,
-}
-
-#[derive(Debug, Clone)]
 struct PendingBindState {
     user_id: i64,
     project_id: Option<i64>,
     expires_at: DateTime<Utc>,
-}
-
-#[derive(Debug, Clone)]
-struct IdentityRow {
-    scope: String,
-    external_id: String,
-    union_id: String,
-    display_name: String,
-    avatar_url: String,
-    extra: Value,
-    updated_at: DateTime<Utc>,
-}
-
-#[derive(Debug, Clone)]
-struct ManagedServiceInfo {
-    available: bool,
-    service_name: String,
-    status: String,
-    runtime_driver: String,
-    external_override_enabled: bool,
-    endpoint_url: String,
-    token: String,
-}
-
-impl ManagedServiceInfo {
-    fn unavailable() -> Self {
-        Self {
-            available: false,
-            service_name: GATEWAY_SERVICE_NAME.to_string(),
-            status: "UNAVAILABLE".to_string(),
-            runtime_driver: String::new(),
-            external_override_enabled: false,
-            endpoint_url: String::new(),
-            token: String::new(),
-        }
-    }
-
-    fn to_meta_json(&self) -> Value {
-        json!({
-            "available": self.available,
-            "service_name": self.service_name,
-            "status": self.status,
-            "runtime_driver": self.runtime_driver,
-            "external_override_enabled": self.external_override_enabled,
-            "endpoint_url": self.endpoint_url
-        })
-    }
 }
 
 #[derive(Debug, Serialize)]
@@ -192,26 +141,22 @@ pub fn build_approval_card_v2(request: &ApprovalCardRequest) -> Result<Value, St
                         {
                             "tag": "column",
                             "width": "auto",
-                            "elements": [
-                                {
-                                    "tag": "button",
-                                    "type": "primary",
-                                    "text": { "tag": "plain_text", "content": "同意" },
-                                    "value": { "decision": "approve", "callback_token": request.callback_token }
-                                }
-                            ]
+                            "elements": [{
+                                "tag": "button",
+                                "type": "primary",
+                                "text": { "tag": "plain_text", "content": "同意" },
+                                "value": { "decision": "approve", "callback_token": request.callback_token }
+                            }]
                         },
                         {
                             "tag": "column",
                             "width": "auto",
-                            "elements": [
-                                {
-                                    "tag": "button",
-                                    "type": "danger",
-                                    "text": { "tag": "plain_text", "content": "拒绝" },
-                                    "value": { "decision": "reject", "callback_token": request.callback_token }
-                                }
-                            ]
+                            "elements": [{
+                                "tag": "button",
+                                "type": "danger",
+                                "text": { "tag": "plain_text", "content": "拒绝" },
+                                "value": { "decision": "reject", "callback_token": request.callback_token }
+                            }]
                         }
                     ]
                 }
@@ -220,169 +165,22 @@ pub fn build_approval_card_v2(request: &ApprovalCardRequest) -> Result<Value, St
     }))
 }
 
-pub fn api_base_for_domain(domain: &str) -> &'static str {
-    if domain.eq_ignore_ascii_case(DOMAIN_LARK) {
-        "https://open.larksuite.com"
-    } else {
-        "https://open.feishu.cn"
-    }
-}
-
-fn resolve_endpoints(domain: &str) -> FeishuEndpoints {
-    if domain.trim().eq_ignore_ascii_case(DOMAIN_LARK) {
-        FeishuEndpoints {
-            ws_domain: "https://open.larksuite.com",
-            open_base_url: "https://open.larksuite.com/open-apis",
-            authorize_url: "https://accounts.larksuite.com/open-apis/authen/v1/authorize",
-            qr_authorize_url: "https://passport.larksuite.com/suite/passport/oauth/authorize",
-            token_url: "https://open.larksuite.com/open-apis/authen/v2/oauth/token",
-            user_info_url: "https://open.larksuite.com/open-apis/authen/v1/user_info",
-            applink_host: "applink.larksuite.com",
-        }
-    } else {
-        FeishuEndpoints {
-            ws_domain: "https://open.feishu.cn",
-            open_base_url: "https://open.feishu.cn/open-apis",
-            authorize_url: "https://accounts.feishu.cn/open-apis/authen/v1/authorize",
-            qr_authorize_url: "https://passport.feishu.cn/suite/passport/oauth/authorize",
-            token_url: "https://open.feishu.cn/open-apis/authen/v2/oauth/token",
-            user_info_url: "https://open.feishu.cn/open-apis/authen/v1/user_info",
-            applink_host: "applink.feishu.cn",
-        }
-    }
-}
-
-fn normalize_domain(raw: Option<&str>) -> String {
-    if raw
-        .unwrap_or(DOMAIN_FEISHU)
-        .trim()
-        .eq_ignore_ascii_case(DOMAIN_LARK)
-    {
-        DOMAIN_LARK.to_string()
-    } else {
-        DOMAIN_FEISHU.to_string()
-    }
-}
-
-fn build_chat_applink(chat_id: &str, domain: &str) -> String {
-    let trimmed = chat_id.trim();
-    if trimmed.is_empty() {
-        return String::new();
-    }
-    let host = resolve_endpoints(domain).applink_host;
-    format!("https://{host}/client/chat/open?openChatId={trimmed}")
-}
-
-fn form_encode_component(input: &str) -> String {
-    let mut output = String::with_capacity(input.len());
-    for byte in input.as_bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                output.push(*byte as char);
-            }
-            b' ' => output.push('+'),
-            _ => output.push_str(&format!("%{:02X}", byte)),
-        }
-    }
-    output
-}
-
-fn parse_bool_flag(raw: Option<&str>) -> bool {
-    matches!(
-        raw.unwrap_or("").trim().to_ascii_lowercase().as_str(),
-        "1" | "true" | "yes"
-    )
-}
-
-fn project_identity_scope(project_id: i64) -> String {
-    format!("{PROJECT_SCOPE_PREFIX}{project_id}")
-}
-
-fn parse_project_id_from_scope(scope: &str) -> Option<i64> {
-    scope
-        .trim()
-        .strip_prefix(PROJECT_SCOPE_PREFIX)
-        .and_then(|value| value.parse::<i64>().ok())
-}
-
-fn parse_optional_i64(value: Option<&Value>) -> Option<i64> {
-    let item = value?;
-    match item {
-        Value::Number(number) => number.as_i64(),
-        Value::String(text) => text.trim().parse::<i64>().ok(),
-        _ => None,
-    }
-}
-
-fn build_user_avatar_url(user_id: i64, avatar_file: &str) -> String {
-    let trimmed = avatar_file.trim();
-    if trimmed.is_empty() {
-        return String::new();
-    }
-    let stem = StdPath::new(trimmed)
-        .file_stem()
-        .and_then(|value| value.to_str())
-        .unwrap_or("");
-    let version = stem.rsplit('_').next().unwrap_or(stem);
-    if version.is_empty() {
-        return String::new();
-    }
-    format!("/api/auth/users/{user_id}/avatar/?v={version}")
-}
-
-fn extract_avatar_url_from_value(value: Option<&Value>) -> String {
-    let Some(item) = value else {
-        return String::new();
-    };
-    if let Some(text) = item.as_str() {
-        return text.trim().to_string();
-    }
-    if let Some(object) = item.as_object() {
-        for key in [
-            "avatar_640",
-            "avatar_240",
-            "avatar_origin",
-            "avatar_72",
-            "avatar_big",
-            "avatar_middle",
-            "avatar_url",
-            "avatar_thumb",
-        ] {
-            if let Some(text) = object.get(key).and_then(Value::as_str) {
-                let trimmed = text.trim();
-                if !trimmed.is_empty() {
-                    return trimmed.to_string();
-                }
-            }
-        }
-    }
-    String::new()
-}
-
-fn extract_oauth_avatar_url(user_info: &Value) -> String {
-    for key in ["avatar_big", "avatar_middle", "avatar_url", "avatar_thumb"] {
-        if let Some(text) = user_info.get(key).and_then(Value::as_str) {
-            let trimmed = text.trim();
-            if !trimmed.is_empty() {
-                return trimmed.to_string();
-            }
-        }
-    }
-    extract_avatar_url_from_value(user_info.get("avatar"))
-}
-
 pub struct LarkPluginState {
     pub pool: Option<PgPool>,
     pub host_url: String,
     pub jwt_secret: String,
     pub data_dir: Option<PathBuf>,
     pub bindings: DashMap<String, Value>,
-    pub approvals: DashMap<String, Value>,
     pub gateway_token: String,
+    pub internal_token: String,
+    pub open_api_base_override: Option<String>,
     bind_states: DashMap<String, PendingBindState>,
-    tenant_tokens: DashMap<String, (DateTime<Utc>, String)>,
-    chats_cache: DashMap<String, (DateTime<Utc>, Vec<Value>)>,
-    users_cache: DashMap<String, (DateTime<Utc>, Vec<Value>)>,
+    pub(crate) tenant_tokens: DashMap<String, (DateTime<Utc>, String)>,
+    pub(crate) chats_cache: DashMap<String, (DateTime<Utc>, Vec<Value>)>,
+    pub(crate) users_cache: DashMap<String, (DateTime<Utc>, Vec<Value>)>,
+    pub(crate) task_threads: DashMap<i64, HashMap<String, String>>,
+    pub(crate) approval_statuses: DashMap<String, Value>,
+    config_version: RwLock<String>,
     pub http_client: reqwest::Client,
 }
 
@@ -409,772 +207,100 @@ impl LarkPluginState {
         data_dir: Option<PathBuf>,
         gateway_token: String,
     ) -> Self {
+        let internal_token = std::env::var("PLUGIN_INTERNAL_TOKEN").unwrap_or_default();
         Self {
             pool,
             host_url: host_url.trim_end_matches('/').to_string(),
             jwt_secret,
             data_dir,
             bindings: DashMap::new(),
-            approvals: DashMap::new(),
             gateway_token,
+            internal_token,
+            open_api_base_override: None,
             bind_states: DashMap::new(),
             tenant_tokens: DashMap::new(),
             chats_cache: DashMap::new(),
             users_cache: DashMap::new(),
+            task_threads: DashMap::new(),
+            approval_statuses: DashMap::new(),
+            config_version: RwLock::new(String::new()),
             http_client: reqwest::Client::builder()
-                .timeout(StdDuration::from_secs(10))
+                .timeout(StdDuration::from_secs(15))
                 .build()
                 .unwrap_or_default(),
         }
     }
-}
 
-fn parse_global_credentials(config: &Value, secrets: &Value) -> FeishuCredentials {
-    let domain = normalize_domain(config.get("domain").and_then(Value::as_str));
-    let endpoints = resolve_endpoints(&domain);
-    let app_id = config
-        .get("app_id")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    let app_secret = secrets
-        .get("app_secret")
-        .or_else(|| secrets.get("app_secret_encrypted"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    let redirect_uri = config
-        .get("redirect_uri")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    let oauth_scopes = match config.get("oauth_scopes").and_then(Value::as_str) {
-        Some(value) => value.split_whitespace().collect::<Vec<&str>>().join(" "),
-        None => DEFAULT_OAUTH_SCOPES.to_string(),
-    };
-    let login_enabled = config
-        .get("login_enabled")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let callback_mode = config
-        .get("callback_mode")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .unwrap_or(CALLBACK_MODE_LONG_CONNECTION)
-        .to_ascii_lowercase();
-    let auto_match_email = config
-        .get("auto_match_email")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
-    FeishuCredentials {
-        domain,
-        app_id,
-        app_secret,
-        redirect_uri,
-        oauth_scopes,
-        login_enabled,
-        callback_mode,
-        auto_match_email,
-        source: "global".to_string(),
-        identity_scope: String::new(),
-        endpoints,
+    pub fn bump_config_version(&self) -> String {
+        let version = Utc::now()
+            .timestamp_nanos_opt()
+            .unwrap_or_else(|| Utc::now().timestamp_millis() * 1_000_000)
+            .to_string();
+        if let Ok(mut guard) = self.config_version.write() {
+            *guard = version.clone();
+        }
+        version
+    }
+
+    pub fn get_config_version(&self) -> String {
+        self.config_version
+            .read()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
     }
 }
 
-fn parse_string_list(value: Option<&Value>) -> Vec<String> {
-    let Some(items) = value.and_then(Value::as_array) else {
-        return Vec::new();
-    };
-    let mut output = Vec::new();
-    let mut seen = HashSet::new();
-    for item in items {
-        let cleaned = item.as_str().unwrap_or("").trim();
-        if !cleaned.is_empty() && seen.insert(cleaned.to_string()) {
-            output.push(cleaned.to_string());
+fn error_response(status: StatusCode, detail: String) -> Response {
+    (status, Json(json!({ "detail": detail, "error": detail }))).into_response()
+}
+
+fn form_encode_component(input: &str) -> String {
+    let mut output = String::with_capacity(input.len());
+    for byte in input.as_bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                output.push(*byte as char);
+            }
+            b' ' => output.push('+'),
+            _ => output.push_str(&format!("%{:02X}", byte)),
         }
     }
     output
 }
 
-fn parse_project_config(config: &Value, secrets: &Value) -> FeishuProjectConfig {
-    let domain = normalize_domain(config.get("domain").and_then(Value::as_str));
-    let oauth_scopes = match config.get("oauth_scopes").and_then(Value::as_str) {
-        Some(value) => value.split_whitespace().collect::<Vec<&str>>().join(" "),
-        None => DEFAULT_OAUTH_SCOPES.to_string(),
-    };
-    FeishuProjectConfig {
-        override_credentials: config
-            .get("override_credentials")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
-        domain,
-        app_id: config
-            .get("app_id")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim()
-            .to_string(),
-        app_secret: secrets
-            .get("app_secret")
-            .or_else(|| secrets.get("app_secret_encrypted"))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim()
-            .to_string(),
-        redirect_uri: config
-            .get("redirect_uri")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim()
-            .to_string(),
-        oauth_scopes,
-        callback_mode: config
-            .get("callback_mode")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .unwrap_or(CALLBACK_MODE_LONG_CONNECTION)
-            .to_ascii_lowercase(),
-        default_notify_enabled: config
-            .get("default_notify_enabled")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
-        default_notify_open_ids: parse_string_list(config.get("default_notify_open_ids")),
-        default_notify_chat_ids: parse_string_list(config.get("default_notify_chat_ids")),
-        default_urgent_mode: config
-            .get("default_urgent_mode")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .unwrap_or("none")
-            .to_ascii_lowercase(),
-        thread_aggregation_enabled: config
-            .get("thread_aggregation_enabled")
-            .and_then(Value::as_bool)
-            .unwrap_or(true),
-        webhook_enabled: config
-            .get("webhook_enabled")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
-        webhook_url: config
-            .get("webhook_url")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim()
-            .to_string(),
-        webhook_secret: secrets
-            .get("webhook_secret")
-            .or_else(|| secrets.get("webhook_secret_encrypted"))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim()
-            .to_string(),
+fn parse_bool_flag(raw: Option<&str>) -> bool {
+    matches!(
+        raw.unwrap_or("").trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes"
+    )
+}
+
+fn parse_optional_i64(value: Option<&Value>) -> Option<i64> {
+    let item = value?;
+    match item {
+        Value::Number(number) => number.as_i64(),
+        Value::String(text) => text.trim().parse::<i64>().ok(),
+        _ => None,
     }
 }
 
-async fn decrypt_via_host(state: &LarkPluginState, ciphertext: &str) -> String {
-    let trimmed = ciphertext.trim();
+pub fn build_user_avatar_url(user_id: i64, avatar_file: &str) -> String {
+    let trimmed = avatar_file.trim();
     if trimmed.is_empty() {
         return String::new();
     }
-    let url = format!("{}/_internal/host/crypto/decrypt", state.host_url);
-    if let Ok(response) = state
-        .http_client
-        .post(&url)
-        .json(&json!({ "ciphertext": trimmed }))
-        .send()
-        .await
-    {
-        if response.status().is_success() {
-            if let Ok(parsed) = response.json::<Value>().await {
-                if let Some(plain) = parsed.get("plaintext").and_then(Value::as_str) {
-                    return plain.trim().to_string();
-                }
-            }
-        }
-    }
-    trimmed.to_string()
-}
-
-async fn encrypt_via_host(state: &LarkPluginState, plaintext: &str) -> String {
-    let trimmed = plaintext.trim();
-    if trimmed.is_empty() {
+    let stem = StdPath::new(trimmed)
+        .file_stem()
+        .and_then(|value| value.to_str())
+        .unwrap_or("");
+    let version = stem.rsplit('_').next().unwrap_or(stem);
+    if version.is_empty() {
         return String::new();
     }
-    let url = format!("{}/_internal/host/crypto/encrypt", state.host_url);
-    if let Ok(response) = state
-        .http_client
-        .post(&url)
-        .json(&json!({ "plaintext": trimmed }))
-        .send()
-        .await
-    {
-        if response.status().is_success() {
-            if let Ok(parsed) = response.json::<Value>().await {
-                if let Some(cipher) = parsed.get("ciphertext").and_then(Value::as_str) {
-                    return cipher.trim().to_string();
-                }
-            }
-        }
-    }
-    trimmed.to_string()
+    format!("/api/auth/users/{user_id}/avatar/?v={version}")
 }
 
-async fn load_global_credentials(state: &LarkPluginState) -> FeishuCredentials {
-    let host_config_url = format!("{}/_internal/host/plugins/{PLUGIN_ID}/config", state.host_url);
-    if let Ok(response) = state.http_client.get(&host_config_url).send().await {
-        if response.status().is_success() {
-            if let Ok(parsed) = response.json::<Value>().await {
-                let config = parsed.get("config").cloned().unwrap_or_else(|| json!({}));
-                let secrets = parsed.get("secrets").cloned().unwrap_or_else(|| json!({}));
-                let has_data = config.as_object().is_some_and(|map| !map.is_empty())
-                    || secrets.as_object().is_some_and(|map| !map.is_empty());
-                if has_data {
-                    return parse_global_credentials(&config, &secrets);
-                }
-            }
-        }
-    }
-
-    if let Some(pool) = &state.pool {
-        if let Ok(Some(record)) = sqlx::query(
-            "SELECT config, secrets FROM public.plugin_system_pluginglobalconfig WHERE plugin_id = $1 LIMIT 1",
-        )
-        .bind(PLUGIN_ID)
-        .fetch_optional(pool)
-        .await
-        {
-            let config: Value = record.try_get("config").unwrap_or_else(|_| json!({}));
-            let mut secrets: Value = record.try_get("secrets").unwrap_or_else(|_| json!({}));
-            if let Some(encrypted) = secrets
-                .get("app_secret_encrypted")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(str::to_string)
-            {
-                let plain = decrypt_via_host(state, &encrypted).await;
-                if let Some(object) = secrets.as_object_mut() {
-                    object.insert("app_secret".to_string(), Value::String(plain));
-                }
-            }
-            return parse_global_credentials(&config, &secrets);
-        }
-    }
-
-    parse_global_credentials(&json!({}), &json!({}))
-}
-
-async fn load_project_config(state: &LarkPluginState, project_id: i64) -> FeishuProjectConfig {
-    let host_config_url = format!(
-        "{}/_internal/host/projects/{project_id}/plugins/{PLUGIN_ID}/config",
-        state.host_url
-    );
-    if let Ok(response) = state.http_client.get(&host_config_url).send().await {
-        if response.status().is_success() {
-            if let Ok(parsed) = response.json::<Value>().await {
-                let config = parsed.get("config").cloned().unwrap_or_else(|| json!({}));
-                let secrets = parsed.get("secrets").cloned().unwrap_or_else(|| json!({}));
-                let has_data = config.as_object().is_some_and(|map| !map.is_empty())
-                    || secrets.as_object().is_some_and(|map| !map.is_empty());
-                if has_data {
-                    return parse_project_config(&config, &secrets);
-                }
-            }
-        }
-    }
-
-    if let Some(pool) = &state.pool {
-        if let Ok(Some(record)) = sqlx::query(
-            "SELECT config, secrets FROM public.projects_projectpluginconfig
-             WHERE project_id = $1 AND plugin_id = $2 LIMIT 1",
-        )
-        .bind(project_id)
-        .bind(PLUGIN_ID)
-        .fetch_optional(pool)
-        .await
-        {
-            let config: Value = record.try_get("config").unwrap_or_else(|_| json!({}));
-            let mut secrets: Value = record.try_get("secrets").unwrap_or_else(|_| json!({}));
-            for (encrypted_key, plain_key) in [
-                ("app_secret_encrypted", "app_secret"),
-                ("webhook_secret_encrypted", "webhook_secret"),
-            ] {
-                if let Some(encrypted) = secrets
-                    .get(encrypted_key)
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty())
-                    .map(str::to_string)
-                {
-                    let plain = decrypt_via_host(state, &encrypted).await;
-                    if let Some(object) = secrets.as_object_mut() {
-                        object.insert(plain_key.to_string(), Value::String(plain));
-                    }
-                }
-            }
-            return parse_project_config(&config, &secrets);
-        }
-    }
-
-    parse_project_config(&json!({}), &json!({}))
-}
-
-async fn resolve_effective_credentials(
-    state: &LarkPluginState,
-    project_id: Option<i64>,
-) -> FeishuCredentials {
-    let global = load_global_credentials(state).await;
-    let Some(project_id) = project_id else {
-        return global;
-    };
-    let project_config = load_project_config(state, project_id).await;
-    if !project_config.override_credentials {
-        return global;
-    }
-    let uses_distinct_app =
-        !project_config.app_id.is_empty() && project_config.app_id != global.app_id;
-    let redirect_uri = if !project_config.redirect_uri.is_empty() {
-        project_config.redirect_uri
-    } else {
-        global.redirect_uri
-    };
-    let endpoints = resolve_endpoints(&project_config.domain);
-    FeishuCredentials {
-        domain: project_config.domain,
-        app_id: project_config.app_id,
-        app_secret: project_config.app_secret,
-        redirect_uri,
-        oauth_scopes: project_config.oauth_scopes,
-        login_enabled: global.login_enabled,
-        callback_mode: project_config.callback_mode,
-        auto_match_email: global.auto_match_email,
-        source: "project".to_string(),
-        identity_scope: if uses_distinct_app {
-            project_identity_scope(project_id)
-        } else {
-            String::new()
-        },
-        endpoints,
-    }
-}
-
-async fn load_gateway_service(state: &LarkPluginState) -> ManagedServiceInfo {
-    if let Some(pool) = &state.pool {
-        if let Ok(Some(record)) = sqlx::query(
-            "SELECT service_name, status, runtime_driver, external_override_enabled,
-                    endpoint_url, external_override_url, encrypted_token,
-                    external_override_encrypted_token
-             FROM public.plugin_system_pluginmanagedservice
-             WHERE plugin_id = $1 AND service_name = $2
-             LIMIT 1",
-        )
-        .bind(PLUGIN_ID)
-        .bind(GATEWAY_SERVICE_NAME)
-        .fetch_optional(pool)
-        .await
-        {
-            let external_override_enabled: bool = record
-                .try_get("external_override_enabled")
-                .unwrap_or(false);
-            let raw_endpoint: String = if external_override_enabled {
-                record.try_get("external_override_url").unwrap_or_default()
-            } else {
-                record.try_get("endpoint_url").unwrap_or_default()
-            };
-            let endpoint_url = raw_endpoint.trim().trim_end_matches('/').to_string();
-            let raw_token: String = if external_override_enabled {
-                record
-                    .try_get("external_override_encrypted_token")
-                    .unwrap_or_default()
-            } else {
-                record.try_get("encrypted_token").unwrap_or_default()
-            };
-            let token = decrypt_via_host(state, &raw_token).await;
-            return ManagedServiceInfo {
-                available: !endpoint_url.is_empty(),
-                service_name: record
-                    .try_get::<String, _>("service_name")
-                    .unwrap_or_else(|_| GATEWAY_SERVICE_NAME.to_string()),
-                status: record
-                    .try_get::<String, _>("status")
-                    .unwrap_or_else(|_| "PENDING".to_string()),
-                runtime_driver: record.try_get::<String, _>("runtime_driver").unwrap_or_default(),
-                external_override_enabled,
-                endpoint_url,
-                token,
-            };
-        }
-    }
-
-    let managed_url = format!(
-        "{}/_internal/host/managed-services/{PLUGIN_ID}/{GATEWAY_SERVICE_NAME}",
-        state.host_url
-    );
-    if let Ok(response) = state.http_client.get(&managed_url).send().await {
-        if response.status().is_success() {
-            if let Ok(parsed) = response.json::<Value>().await {
-                let endpoint_url = parsed
-                    .get("endpoint_url")
-                    .or_else(|| parsed.get("base_url"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .trim()
-                    .trim_end_matches('/')
-                    .to_string();
-                if !endpoint_url.is_empty() {
-                    let raw_token = parsed
-                        .get("auth_token")
-                        .or_else(|| parsed.get("token"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    let token = decrypt_via_host(state, raw_token).await;
-                    return ManagedServiceInfo {
-                        available: true,
-                        service_name: GATEWAY_SERVICE_NAME.to_string(),
-                        status: parsed
-                            .get("status")
-                            .and_then(Value::as_str)
-                            .unwrap_or("READY")
-                            .to_string(),
-                        runtime_driver: parsed
-                            .get("runtime_driver")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string(),
-                        external_override_enabled: parsed
-                            .get("is_override")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false),
-                        endpoint_url,
-                        token,
-                    };
-                }
-            }
-        }
-    }
-
-    ManagedServiceInfo::unavailable()
-}
-
-fn caller_user_id_opt(headers: &HeaderMap) -> Option<i64> {
-    headers
-        .get("x-tasknexus-user-id")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|text| text.trim().parse::<i64>().ok())
-}
-
-fn caller_username(headers: &HeaderMap) -> String {
-    headers
-        .get("x-tasknexus-username")
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("admin")
-        .trim()
-        .to_string()
-}
-
-fn caller_role(headers: &HeaderMap) -> String {
-    headers
-        .get("x-tasknexus-role")
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("")
-        .trim()
-        .to_uppercase()
-}
-
-fn caller_user(headers: &HeaderMap) -> String {
-    headers
-        .get("x-tasknexus-user-id")
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("anonymous")
-        .to_string()
-}
-
-async fn is_owner_user(pool: &PgPool, user_id: i64, role_header: &str) -> bool {
-    if role_header == "OWNER" || role_header == "SUPER_ADMIN" {
-        return true;
-    }
-    sqlx::query_scalar::<_, bool>(
-        "SELECT (platform_role = 'OWNER' OR is_superuser) FROM public.users_user WHERE id = $1 LIMIT 1",
-    )
-    .bind(user_id)
-    .fetch_optional(pool)
-    .await
-    .ok()
-    .flatten()
-    .unwrap_or(false)
-}
-
-async fn list_accessible_projects(
-    pool: &PgPool,
-    user_id: i64,
-    role_header: &str,
-) -> Vec<(i64, String)> {
-    let rows = if is_owner_user(pool, user_id, role_header).await {
-        sqlx::query("SELECT id::bigint AS id, name FROM public.projects_project ORDER BY name ASC, id ASC")
-            .fetch_all(pool)
-            .await
-            .unwrap_or_default()
-    } else {
-        sqlx::query(
-            "SELECT DISTINCT p.id::bigint AS id, p.name
-             FROM public.projects_project p
-             JOIN public.projects_projectmember m ON m.project_id = p.id
-             WHERE m.user_id = $1
-             ORDER BY p.name ASC, p.id ASC",
-        )
-        .bind(user_id)
-        .fetch_all(pool)
-        .await
-        .unwrap_or_default()
-    };
-    rows.into_iter()
-        .map(|row| {
-            (
-                row.try_get::<i64, _>("id").unwrap_or_default(),
-                row.try_get::<String, _>("name").unwrap_or_default(),
-            )
-        })
-        .collect()
-}
-
-async fn verify_project_access(
-    pool: &PgPool,
-    user_id: i64,
-    role_header: &str,
-    project_id: i64,
-) -> Result<(i64, String), String> {
-    let project_name: Option<String> = sqlx::query_scalar(
-        "SELECT name FROM public.projects_project WHERE id = $1 LIMIT 1",
-    )
-    .bind(project_id)
-    .fetch_optional(pool)
-    .await
-    .map_err(|error| format!("查询项目失败：{error}"))?;
-    let Some(name) = project_name else {
-        return Err("目标项目不存在。".to_string());
-    };
-    if is_owner_user(pool, user_id, role_header).await {
-        return Ok((project_id, name));
-    }
-    let is_member: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM public.projects_projectmember WHERE project_id = $1 AND user_id = $2)",
-    )
-    .bind(project_id)
-    .bind(user_id)
-    .fetch_one(pool)
-    .await
-    .unwrap_or(false);
-    if !is_member {
-        return Err("你无权访问该项目。".to_string());
-    }
-    Ok((project_id, name))
-}
-
-async fn load_user_identity(
-    pool: &PgPool,
-    user_id: i64,
-    scope: &str,
-) -> Option<IdentityRow> {
-    let row = sqlx::query(
-        "SELECT scope, external_id, union_id, display_name, avatar_url, extra, updated_at
-         FROM public.users_externaluseridentity
-         WHERE user_id = $1 AND provider = $2 AND scope = $3 AND external_id <> ''
-         LIMIT 1",
-    )
-    .bind(user_id)
-    .bind(PLUGIN_ID)
-    .bind(scope)
-    .fetch_optional(pool)
-    .await
-    .ok()
-    .flatten()?;
-    Some(IdentityRow {
-        scope: row.try_get("scope").unwrap_or_default(),
-        external_id: row.try_get("external_id").unwrap_or_default(),
-        union_id: row.try_get("union_id").unwrap_or_default(),
-        display_name: row.try_get("display_name").unwrap_or_default(),
-        avatar_url: row.try_get("avatar_url").unwrap_or_default(),
-        extra: row.try_get("extra").unwrap_or_else(|_| json!({})),
-        updated_at: row
-            .try_get::<DateTime<Utc>, _>("updated_at")
-            .unwrap_or_else(|_| Utc::now()),
-    })
-}
-
-fn serialize_feishu_binding(
-    identity: Option<&IdentityRow>,
-    project: Option<(i64, &str)>,
-    configured: bool,
-    domain: &str,
-    app_id: &str,
-) -> Value {
-    let mut map = serde_json::Map::new();
-    if let Some((project_id, project_name)) = project {
-        map.insert("project_id".to_string(), json!(project_id));
-        map.insert("project_name".to_string(), json!(project_name));
-    }
-    map.insert("configured".to_string(), json!(configured));
-    if !domain.is_empty() {
-        map.insert("domain".to_string(), json!(domain));
-    }
-    if !app_id.is_empty() {
-        map.insert("app_id".to_string(), json!(app_id));
-    }
-    let Some(record) = identity else {
-        map.insert("bound".to_string(), json!(false));
-        return Value::Object(map);
-    };
-    let has_refresh = record
-        .extra
-        .get("refresh_token_encrypted")
-        .and_then(Value::as_str)
-        .is_some_and(|value| !value.is_empty());
-    let expires_at = record
-        .extra
-        .get("expires_at")
-        .and_then(Value::as_str)
-        .filter(|value| !value.is_empty())
-        .map(|value| json!(value))
-        .unwrap_or(Value::Null);
-    map.insert("bound".to_string(), json!(true));
-    map.insert("open_id".to_string(), json!(record.external_id));
-    map.insert("union_id".to_string(), json!(record.union_id));
-    map.insert("feishu_name".to_string(), json!(record.display_name));
-    map.insert("feishu_avatar_url".to_string(), json!(record.avatar_url));
-    map.insert(
-        "scope".to_string(),
-        json!(record.extra.get("scope").and_then(Value::as_str).unwrap_or("")),
-    );
-    map.insert("expires_at".to_string(), expires_at);
-    map.insert("has_refresh_token".to_string(), json!(has_refresh));
-    map.insert("updated_at".to_string(), json!(record.updated_at.to_rfc3339()));
-    Value::Object(map)
-}
-
-async fn get_tenant_access_token(
-    state: &LarkPluginState,
-    credentials: &FeishuCredentials,
-    force_refresh: bool,
-) -> Result<String, String> {
-    if credentials.app_id.is_empty() || credentials.app_secret.is_empty() {
-        return Err("飞书 App ID 或 App Secret 未配置，请在飞书插件配置页中完成配置。".to_string());
-    }
-    let cache_key = format!("{}:{}", credentials.domain, credentials.app_id);
-    if !force_refresh {
-        if let Some(entry) = state.tenant_tokens.get(&cache_key) {
-            if entry.0 > Utc::now() {
-                return Ok(entry.1.clone());
-            }
-        }
-    }
-    let url = format!(
-        "{}/auth/v3/tenant_access_token/internal",
-        credentials.endpoints.open_base_url
-    );
-    let response = state
-        .http_client
-        .post(&url)
-        .json(&json!({
-            "app_id": credentials.app_id,
-            "app_secret": credentials.app_secret
-        }))
-        .send()
-        .await
-        .map_err(|error| format!("请求飞书认证接口异常：{error}"))?;
-    let data: Value = response
-        .json()
-        .await
-        .map_err(|error| format!("解析飞书认证响应失败：{error}"))?;
-    if data.get("code").and_then(Value::as_i64) != Some(0) {
-        let message = data
-            .get("msg")
-            .and_then(Value::as_str)
-            .unwrap_or("未知错误");
-        return Err(format!("获取飞书 Token 失败：{message}"));
-    }
-    let token = data
-        .get("tenant_access_token")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("")
-        .to_string();
-    if token.is_empty() {
-        return Err("飞书返回空的 tenant_access_token。".to_string());
-    }
-    let expire = data.get("expire").and_then(Value::as_i64).unwrap_or(5400);
-    let ttl = (expire - 300).clamp(60, 5400);
-    state
-        .tenant_tokens
-        .insert(cache_key, (Utc::now() + Duration::seconds(ttl), token.clone()));
-    Ok(token)
-}
-
-async fn resolve_open_ids_by_emails(
-    state: &LarkPluginState,
-    credentials: &FeishuCredentials,
-    emails: &[String],
-) -> HashMap<String, String> {
-    if !credentials.auto_match_email || emails.is_empty() {
-        return HashMap::new();
-    }
-    let Ok(token) = get_tenant_access_token(state, credentials, false).await else {
-        return HashMap::new();
-    };
-    let mut matched = HashMap::new();
-    for chunk in emails.chunks(50) {
-        let response = match state
-            .http_client
-            .post(format!(
-                "{}/contact/v3/users/batch_get_id",
-                credentials.endpoints.open_base_url
-            ))
-            .query(&[("user_id_type", "open_id")])
-            .header("Authorization", format!("Bearer {token}"))
-            .json(&json!({ "emails": chunk }))
-            .send()
-            .await
-        {
-            Ok(response) => response,
-            Err(_) => break,
-        };
-        if !response.status().is_success() {
-            break;
-        }
-        let Ok(data) = response.json::<Value>().await else {
-            break;
-        };
-        if data.get("code").and_then(Value::as_i64) != Some(0) {
-            break;
-        }
-        if let Some(items) = data.pointer("/data/user_list").and_then(Value::as_array) {
-            for item in items {
-                let email = item
-                    .get("email")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .trim()
-                    .to_ascii_lowercase();
-                let open_id = item
-                    .get("user_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
-                if !email.is_empty() && !open_id.is_empty() {
-                    matched.insert(email, open_id);
-                }
-            }
-        }
-    }
-    matched
-}
-
-fn issue_jwt_pair(user_id: i64, jwt_secret: &str) -> Result<(String, String), String> {
+pub fn issue_jwt_pair(user_id: i64, jwt_secret: &str) -> Result<(String, String), String> {
     let now = Utc::now();
     let key = EncodingKey::from_secret(jwt_secret.as_bytes());
     let access_claims = SimpleJwtClaims {
@@ -1198,153 +324,125 @@ fn issue_jwt_pair(user_id: i64, jwt_secret: &str) -> Result<(String, String), St
     Ok((access, refresh))
 }
 
-async fn exchange_oauth_code(
-    state: &LarkPluginState,
-    credentials: &FeishuCredentials,
-    code: &str,
-) -> Result<Value, String> {
-    if credentials.app_id.is_empty() || credentials.app_secret.is_empty() {
-        return Err("飞书应用凭证未配置。".to_string());
-    }
-    let response = state
-        .http_client
-        .post(credentials.endpoints.token_url)
-        .json(&json!({
-            "grant_type": "authorization_code",
-            "client_id": credentials.app_id,
-            "client_secret": credentials.app_secret,
-            "code": code,
-            "redirect_uri": credentials.redirect_uri
-        }))
-        .send()
+async fn list_accessible_projects(
+    pool: &PgPool,
+    user_id: i64,
+    role_header: &str,
+) -> Vec<(i64, String)> {
+    let rows = if is_owner_user(pool, user_id, role_header).await {
+        sqlx::query(
+            "SELECT id::bigint AS id, name FROM public.projects_project ORDER BY name ASC, id ASC",
+        )
+        .fetch_all(pool)
         .await
-        .map_err(|error| format!("换取飞书访问令牌失败：{error}"))?;
-    let data: Value = response
-        .json()
-        .await
-        .map_err(|error| format!("解析飞书令牌响应失败：{error}"))?;
-    if data.get("error").is_some()
-        || data.get("code").and_then(Value::as_i64).unwrap_or(0) != 0
-    {
-        let message = data
-            .get("error_description")
-            .or_else(|| data.get("message"))
-            .or_else(|| data.get("msg"))
-            .and_then(Value::as_str)
-            .unwrap_or("未知错误");
-        return Err(format!("换取飞书访问令牌失败：{message}"));
-    }
-    if data.get("access_token").is_some() {
-        Ok(data)
+        .unwrap_or_default()
     } else {
-        Ok(data.get("data").cloned().unwrap_or_else(|| json!({})))
-    }
+        sqlx::query(
+            "SELECT DISTINCT p.id::bigint AS id, p.name
+             FROM public.projects_project p
+             JOIN public.projects_projectmember m ON m.project_id = p.id
+             WHERE m.user_id = $1
+             ORDER BY p.name ASC, p.id ASC",
+        )
+        .bind(user_id)
+        .fetch_all(pool)
+        .await
+        .unwrap_or_default()
+    };
+    rows.into_iter()
+        .map(|row| {
+            (
+                row.try_get::<i64, _>("id").unwrap_or_default(),
+                row.try_get::<String, _>("name").unwrap_or_default(),
+            )
+        })
+        .collect()
 }
 
-async fn fetch_oauth_user_info(
+async fn resolve_optional_project_for_caller(
     state: &LarkPluginState,
-    credentials: &FeishuCredentials,
-    access_token: &str,
-) -> Result<Value, String> {
-    let response = state
-        .http_client
-        .get(credentials.endpoints.user_info_url)
-        .header("Authorization", format!("Bearer {access_token}"))
-        .send()
-        .await
-        .map_err(|error| format!("获取飞书用户信息失败：{error}"))?;
-    let status = response.status();
-    let data: Value = response
-        .json()
-        .await
-        .map_err(|error| format!("解析飞书用户信息失败：{error}"))?;
-    if status != StatusCode::OK || data.get("code").and_then(Value::as_i64) != Some(0) {
-        let message = data
-            .get("message")
-            .or_else(|| data.get("msg"))
-            .and_then(Value::as_str)
-            .unwrap_or("未知错误");
-        return Err(format!("获取飞书用户信息失败：{message}"));
-    }
-    Ok(data.get("data").cloned().unwrap_or_else(|| json!({})))
-}
-
-async fn build_token_extra(
-    state: &LarkPluginState,
-    token_data: &Value,
-    existing_extra: Option<&Value>,
-    credentials: &FeishuCredentials,
-) -> Value {
-    let mut map = existing_extra
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    map.insert("domain".to_string(), json!(credentials.domain));
-    if !credentials.app_id.is_empty() {
-        map.insert("app_id".to_string(), json!(credentials.app_id));
-    }
-    if let Some(access_token) = token_data
-        .get("access_token")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        let encrypted = encrypt_via_host(state, access_token).await;
-        map.insert("access_token_encrypted".to_string(), json!(encrypted));
-    }
-    if let Some(refresh_token) = token_data
-        .get("refresh_token")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        let encrypted = encrypt_via_host(state, refresh_token).await;
-        map.insert("refresh_token_encrypted".to_string(), json!(encrypted));
-    }
-    let token_type = token_data
-        .get("token_type")
-        .and_then(Value::as_str)
-        .unwrap_or("Bearer");
-    let scope = token_data
-        .get("scope")
-        .and_then(Value::as_str)
-        .unwrap_or(&credentials.oauth_scopes);
-    map.insert("token_type".to_string(), json!(token_type));
-    map.insert("scope".to_string(), json!(scope));
-    if let Some(seconds) = token_data
-        .get("expires_in")
-        .and_then(Value::as_i64)
-        .filter(|value| *value > 0)
-    {
-        map.insert(
-            "expires_at".to_string(),
-            json!((Utc::now() + Duration::seconds(seconds)).to_rfc3339()),
-        );
-    }
-    if let Some(seconds) = token_data
-        .get("refresh_token_expires_in")
-        .and_then(Value::as_i64)
-        .filter(|value| *value > 0)
-    {
-        map.insert(
-            "refresh_expires_at".to_string(),
-            json!((Utc::now() + Duration::seconds(seconds)).to_rfc3339()),
-        );
-    }
-    Value::Object(map)
+    caller: &CallerContext,
+    raw_project_id: Option<&str>,
+    minimum_role: &str,
+) -> Result<Option<i64>, (StatusCode, String)> {
+    let Some(raw) = raw_project_id.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    let project_id = raw
+        .parse::<i64>()
+        .map_err(|_| (StatusCode::FORBIDDEN, "请指定有效的项目 ID。".to_string()))?;
+    verify_project_role(state.pool.as_ref(), caller, project_id, minimum_role).await?;
+    Ok(Some(project_id))
 }
 
 pub fn build_router(state: Arc<LarkPluginState>) -> Router {
     Router::new()
         .route("/_internal/health", get(internal_health))
         .route(
-            "/_internal/components/{component_code}/execute",
-            post(internal_execute_component),
+            "/_internal/config/global/serialize",
+            post(internal_config_global_serialize),
         )
-        .route("/_internal/mcp/{tool_name}/call", post(internal_call_mcp))
+        .route(
+            "/_internal/config/global/validate_and_split",
+            post(internal_config_global_validate_and_split),
+        )
+        .route(
+            "/_internal/config/global/after_save",
+            post(internal_config_after_save),
+        )
+        .route(
+            "/_internal/config/project/serialize",
+            post(internal_config_project_serialize),
+        )
+        .route(
+            "/_internal/config/project/validate_and_split",
+            post(internal_config_project_validate_and_split),
+        )
+        .route(
+            "/_internal/config/project/after_save",
+            post(internal_config_after_save),
+        )
+        .route("/_internal/hooks/task_terminal", post(internal_hook_task_terminal))
+        .route("/_internal/hooks/task_notify", post(internal_hook_task_terminal))
+        .route(
+            "/_internal/hooks/test_task_notify",
+            post(internal_hook_test_task_notify),
+        )
+        .route(
+            "/_internal/hooks/task_manual_intervention",
+            post(internal_hook_manual_intervention),
+        )
+        .route(
+            "/_internal/hooks/task_waiting_approval",
+            post(internal_hook_waiting_approval),
+        )
+        .route(
+            "/_internal/hooks/task_waiting_interaction",
+            post(internal_hook_waiting_interaction),
+        )
+        .route(
+            "/_internal/third_party_accounts/resolve_env",
+            post(internal_third_party_resolve_env),
+        )
+        .route(
+            "/_internal/third_party_accounts/status",
+            post(internal_third_party_status),
+        )
+        .route(
+            "/_internal/third_party_accounts/check_binding",
+            post(internal_third_party_status),
+        )
+        .route(
+            "/_internal/components/{component_code}/execute",
+            post(internal_execute_component).layer(DefaultBodyLimit::max(48 * 1024 * 1024)),
+        )
+        .route(
+            "/_internal/mcp/{tool_name}/call",
+            post(internal_call_mcp).layer(DefaultBodyLimit::max(48 * 1024 * 1024)),
+        )
         .route(
             "/_internal/services/{service_name}/call",
-            post(internal_call_service),
+            post(internal_call_service).layer(DefaultBodyLimit::max(48 * 1024 * 1024)),
         )
         .route("/api/auth/feishu/login_url", get(get_login_url))
         .route("/api/auth/feishu/qr_login_url", get(get_qr_login_url))
@@ -1362,23 +460,44 @@ pub fn build_router(state: Arc<LarkPluginState>) -> Router {
         .route("/api/feishu/project-defaults", get(project_defaults))
         .route("/api/feishu/test-connection", post(test_connection))
         .route("/api/feishu/send-test-card", post(send_test_card))
-        .route("/api/feishu/send-file", post(send_file))
+        .route(
+            "/api/feishu/send-file",
+            post(send_file).layer(DefaultBodyLimit::max(48 * 1024 * 1024)),
+        )
         .route(
             "/api/feishu/approvals/definitions/{approval_code}",
-            get(get_approval_definition),
+            get(http_get_approval_definition),
         )
-        .route("/api/feishu/approvals/instances", post(create_approval_instance))
+        .route(
+            "/api/feishu/approvals/instances",
+            post(http_create_approval_instance),
+        )
         .route(
             "/api/feishu/approvals/instances/{instance_code}",
-            get(get_approval_instance),
+            get(http_get_approval_instance),
         )
-        .route("/api/feishu/card-callback", post(handle_card_callback))
+        .route(
+            "/api/feishu/approvals/instances/{instance_code}/cancel",
+            post(http_cancel_approval_instance),
+        )
+        .route(
+            "/api/feishu/approvals/tasks/approve",
+            post(http_approve_approval_task),
+        )
+        .route(
+            "/api/feishu/approvals/tasks/reject",
+            post(http_reject_approval_task),
+        )
+        .route("/api/feishu/card-callback", post(handle_card_callback_global))
         .route(
             "/api/feishu/card-callback/{project_id}",
-            post(handle_card_callback),
+            post(handle_card_callback_project),
         )
-        .route("/api/feishu/events", post(handle_event_callback))
-        .route("/api/feishu/events/{project_id}", post(handle_event_callback))
+        .route("/api/feishu/events", post(handle_card_callback_global))
+        .route(
+            "/api/feishu/events/{project_id}",
+            post(handle_card_callback_project),
+        )
         .route("/api/feishu/internal/ws-apps", get(internal_ws_apps))
         .route("/api/feishu/internal/ws-event", post(internal_ws_event))
         .layer(CorsLayer::permissive())
@@ -1390,7 +509,301 @@ pub fn build_service(state: Arc<LarkPluginState>) -> NormalizePath<Router> {
 }
 
 async fn internal_health() -> Json<Value> {
-    Json(json!({ "ok": true, "plugin_id": "feishu", "version": "2.2.1" }))
+    Json(json!({
+        "ok": true,
+        "plugin_id": PLUGIN_ID,
+        "version": env!("CARGO_PKG_VERSION")
+    }))
+}
+
+async fn internal_config_global_serialize(
+    State(state): State<Arc<LarkPluginState>>,
+    Json(body): Json<Value>,
+) -> Response {
+    let raw_config = body.get("config").cloned().unwrap_or_else(|| json!({}));
+    let raw_secrets = body.get("secrets").cloned().unwrap_or_else(|| json!({}));
+    match serialize_global_config_with_secrets(&state, &raw_config, &raw_secrets).await {
+        Ok(serialized) => Json(json!({ "config": serialized })).into_response(),
+        Err(error) => error_response(StatusCode::BAD_REQUEST, error),
+    }
+}
+
+async fn internal_config_global_validate_and_split(
+    State(state): State<Arc<LarkPluginState>>,
+    Json(body): Json<Value>,
+) -> Response {
+    let raw_config = body
+        .get("raw_config")
+        .or_else(|| body.get("config"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let existing_config = body
+        .get("existing_config")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let existing_secrets = body
+        .get("existing_secrets")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    match validate_and_split_global_config(&state, &raw_config, &existing_config, &existing_secrets)
+        .await
+    {
+        Ok((config, secrets)) => Json(json!({ "config": config, "secrets": secrets })).into_response(),
+        Err(error) => {
+            let status = if error.contains("加密") {
+                StatusCode::BAD_GATEWAY
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            error_response(status, error)
+        }
+    }
+}
+
+async fn internal_config_project_serialize(
+    State(state): State<Arc<LarkPluginState>>,
+    Json(body): Json<Value>,
+) -> Response {
+    let raw_config = body.get("config").cloned().unwrap_or_else(|| json!({}));
+    let raw_secrets = body.get("secrets").cloned().unwrap_or_else(|| json!({}));
+    match serialize_project_config_with_secrets(&state, &raw_config, &raw_secrets).await {
+        Ok(serialized) => Json(json!({ "config": serialized })).into_response(),
+        Err(error) => error_response(StatusCode::BAD_REQUEST, error),
+    }
+}
+
+async fn internal_config_project_validate_and_split(
+    State(state): State<Arc<LarkPluginState>>,
+    Json(body): Json<Value>,
+) -> Response {
+    let raw_config = body
+        .get("raw_config")
+        .or_else(|| body.get("config"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let existing_config = body
+        .get("existing_config")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let existing_secrets = body
+        .get("existing_secrets")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    match validate_and_split_project_config(
+        &state,
+        &raw_config,
+        &existing_config,
+        &existing_secrets,
+    )
+    .await
+    {
+        Ok((config, secrets)) => Json(json!({ "config": config, "secrets": secrets })).into_response(),
+        Err(error) => {
+            let status = if error.contains("加密") {
+                StatusCode::BAD_GATEWAY
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            error_response(status, error)
+        }
+    }
+}
+
+async fn internal_config_after_save(
+    State(state): State<Arc<LarkPluginState>>,
+    Json(_body): Json<Value>,
+) -> Response {
+    let config_version = state.bump_config_version();
+    let sync = push_apps_to_gateway(&state).await;
+    Json(json!({
+        "ok": true,
+        "config_version": config_version,
+        "gateway_sync": sync
+    }))
+    .into_response()
+}
+
+async fn internal_hook_task_terminal(
+    State(state): State<Arc<LarkPluginState>>,
+    Json(payload): Json<Value>,
+) -> Response {
+    Json(handle_task_terminal_hook(&state, &payload).await).into_response()
+}
+
+async fn internal_hook_test_task_notify(
+    State(state): State<Arc<LarkPluginState>>,
+    headers: HeaderMap,
+    Json(payload): Json<Value>,
+) -> Response {
+    let user_id = caller_user_id_optional(&headers);
+    Json(handle_test_task_notify_hook(&state, &payload, user_id).await).into_response()
+}
+
+async fn internal_hook_manual_intervention(
+    State(state): State<Arc<LarkPluginState>>,
+    Json(payload): Json<Value>,
+) -> Response {
+    Json(handle_task_manual_intervention_hook(&state, &payload).await).into_response()
+}
+
+async fn internal_hook_waiting_approval(
+    State(state): State<Arc<LarkPluginState>>,
+    Json(payload): Json<Value>,
+) -> Response {
+    Json(handle_task_waiting_approval_hook(&state, &payload).await).into_response()
+}
+
+async fn internal_hook_waiting_interaction(
+    State(state): State<Arc<LarkPluginState>>,
+    Json(payload): Json<Value>,
+) -> Response {
+    Json(handle_task_waiting_interaction_hook(&state, &payload).await).into_response()
+}
+
+async fn internal_third_party_status(
+    State(state): State<Arc<LarkPluginState>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let user_id =
+        parse_optional_i64(body.get("user_id")).or_else(|| caller_user_id_optional(&headers));
+    let project_id = parse_optional_i64(body.get("project_id").or_else(|| body.get("project")));
+    let credentials = resolve_effective_credentials(&state, project_id).await;
+    let configured = is_effective_oauth_configured(&credentials);
+    let bound = match user_id {
+        Some(uid) => {
+            if let Some(pool) = &state.pool {
+                load_user_identity(pool, uid, &credentials.identity_scope)
+                    .await
+                    .is_some()
+            } else {
+                state
+                    .bindings
+                    .get(&format!("{uid}:{}", credentials.identity_scope))
+                    .or_else(|| state.bindings.get(&uid.to_string()))
+                    .is_some()
+            }
+        }
+        None => false,
+    };
+    Json(json!({
+        "provider": PLUGIN_ID,
+        "configured": configured,
+        "bound": bound,
+        "unconfigured_message": UNCONFIGURED_OAUTH_MESSAGE,
+        "unbound_message": UNBOUND_ACCOUNT_MESSAGE
+    }))
+    .into_response()
+}
+
+async fn internal_third_party_resolve_env(
+    State(state): State<Arc<LarkPluginState>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Some(provider) = body.get("provider").and_then(Value::as_str).map(str::trim) {
+        if !provider.is_empty() && provider != PLUGIN_ID {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                format!("不支持的第三方账号提供方：{provider}"),
+            );
+        }
+    }
+    let user_id =
+        parse_optional_i64(body.get("user_id")).or_else(|| caller_user_id_optional(&headers));
+    let project_id = parse_optional_i64(body.get("project_id").or_else(|| body.get("project")));
+    let credentials = resolve_effective_credentials(&state, project_id).await;
+    let configured = is_effective_oauth_configured(&credentials);
+    if !configured {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "provider": PLUGIN_ID,
+                "configured": false,
+                "bound": false,
+                "error": UNCONFIGURED_OAUTH_MESSAGE,
+                "detail": UNCONFIGURED_OAUTH_MESSAGE
+            })),
+        )
+            .into_response();
+    }
+
+    let Some(uid) = user_id else {
+        let message = "当前工作流需要飞书账号授权，请先登录并绑定飞书账号。";
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({
+                "provider": PLUGIN_ID,
+                "configured": true,
+                "bound": false,
+                "error": message,
+                "detail": message
+            })),
+        )
+            .into_response();
+    };
+
+    if body
+        .get("check_only")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        let bound = if let Some(pool) = &state.pool {
+            load_user_identity(pool, uid, &credentials.identity_scope)
+                .await
+                .is_some()
+        } else {
+            state
+                .bindings
+                .get(&format!("{uid}:{}", credentials.identity_scope))
+                .or_else(|| state.bindings.get(&uid.to_string()))
+                .is_some()
+        };
+        if !bound {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "provider": PLUGIN_ID,
+                    "configured": true,
+                    "bound": false,
+                    "error": UNBOUND_ACCOUNT_MESSAGE,
+                    "detail": UNBOUND_ACCOUNT_MESSAGE
+                })),
+            )
+                .into_response();
+        }
+        return Json(json!({
+            "provider": PLUGIN_ID,
+            "configured": true,
+            "bound": true
+        }))
+        .into_response();
+    }
+
+    match get_feishu_user_credentials(&state, uid, project_id).await {
+        Ok(user_credentials) => {
+            let env_map = build_feishu_auth_environment_map(&user_credentials);
+            Json(json!({
+                "provider": PLUGIN_ID,
+                "configured": true,
+                "bound": true,
+                "env": env_map
+            }))
+            .into_response()
+        }
+        Err((StatusCode::NOT_FOUND, _)) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "provider": PLUGIN_ID,
+                "configured": true,
+                "bound": false,
+                "error": UNBOUND_ACCOUNT_MESSAGE,
+                "detail": UNBOUND_ACCOUNT_MESSAGE
+            })),
+        )
+            .into_response(),
+        Err((status, message)) => error_response(status, message),
+    }
 }
 
 #[derive(Deserialize)]
@@ -1414,26 +827,27 @@ async fn get_login_url(
         .map(str::trim)
         .filter(|value| !value.is_empty())
     {
-        let Some(user_id) = caller_user_id_opt(&headers) else {
-            return (
-                StatusCode::UNAUTHORIZED,
-                Json(json!({ "detail": "绑定项目飞书账号需要先登录。" })),
-            )
-                .into_response();
-        };
-        let Ok(project_id) = raw_project_id.parse::<i64>() else {
-            return (
-                StatusCode::FORBIDDEN,
-                Json(json!({ "detail": "请指定有效的项目 ID。" })),
-            )
-                .into_response();
-        };
-        if let Some(pool) = &state.pool {
-            let role = caller_role(&headers);
-            if let Err(error) = verify_project_access(pool, user_id, &role, project_id).await {
-                return (StatusCode::FORBIDDEN, Json(json!({ "detail": error }))).into_response();
+        let caller = match require_authenticated_caller(&headers) {
+            Ok(context) => context,
+            Err(_) => {
+                return error_response(
+                    StatusCode::UNAUTHORIZED,
+                    "绑定项目飞书账号需要先登录。".to_string(),
+                );
             }
-        }
+        };
+        let project_id = match resolve_optional_project_for_caller(
+            &state,
+            &caller,
+            Some(raw_project_id),
+            "REPORTER",
+        )
+        .await
+        {
+            Ok(Some(identifier)) => identifier,
+            Ok(None) => unreachable!(),
+            Err((status, message)) => return error_response(status, message),
+        };
         resolved_project_id = Some(project_id);
         if oauth_state.is_empty() {
             let mut random_bytes = [0u8; 24];
@@ -1443,7 +857,7 @@ async fn get_login_url(
             state.bind_states.insert(
                 oauth_state.clone(),
                 PendingBindState {
-                    user_id,
+                    user_id: caller.user_id,
                     project_id: Some(project_id),
                     expires_at: Utc::now() + Duration::seconds(BIND_STATE_TTL_SECONDS),
                 },
@@ -1453,11 +867,10 @@ async fn get_login_url(
 
     let credentials = resolve_effective_credentials(&state, resolved_project_id).await;
     if credentials.app_id.is_empty() || credentials.redirect_uri.is_empty() {
-        return (
+        return error_response(
             StatusCode::BAD_REQUEST,
-            Json(json!({ "detail": "飞书应用 App ID 或 Redirect URI 未配置。" })),
-        )
-            .into_response();
+            "飞书应用 App ID 或 Redirect URI 未配置。".to_string(),
+        );
     }
 
     let mut authorize_url = format!(
@@ -1490,11 +903,10 @@ async fn get_qr_login_url(
     let oauth_state = query.state.unwrap_or_default();
     let credentials = load_global_credentials(&state).await;
     if credentials.app_id.is_empty() || credentials.redirect_uri.is_empty() {
-        return (
+        return error_response(
             StatusCode::BAD_REQUEST,
-            Json(json!({ "detail": "飞书应用 App ID 或 Redirect URI 未配置。" })),
-        )
-            .into_response();
+            "飞书应用 App ID 或 Redirect URI 未配置。".to_string(),
+        );
     }
     let goto_url = format!(
         "{}?client_id={}&redirect_uri={}&response_type=code&state={}",
@@ -1522,11 +934,7 @@ async fn oauth_callback(
 ) -> Response {
     let code = query.code.as_deref().unwrap_or("").trim();
     if code.is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "detail": "缺少授权码 code。" })),
-        )
-            .into_response();
+        return error_response(StatusCode::BAD_REQUEST, "缺少授权码 code。".to_string());
     }
     let Some(pool) = &state.pool else {
         return Json(json!({ "ok": true, "code": code })).into_response();
@@ -1534,9 +942,7 @@ async fn oauth_callback(
     let credentials = load_global_credentials(&state).await;
     let token_data = match exchange_oauth_code(&state, &credentials, code).await {
         Ok(data) => data,
-        Err(detail) => {
-            return (StatusCode::BAD_REQUEST, Json(json!({ "detail": detail }))).into_response();
-        }
+        Err(detail) => return error_response(StatusCode::BAD_REQUEST, detail),
     };
     let access_token = token_data
         .get("access_token")
@@ -1544,17 +950,14 @@ async fn oauth_callback(
         .unwrap_or("")
         .trim();
     if access_token.is_empty() {
-        return (
+        return error_response(
             StatusCode::BAD_REQUEST,
-            Json(json!({ "detail": "获取飞书访问令牌失败。" })),
-        )
-            .into_response();
+            "获取飞书访问令牌失败。".to_string(),
+        );
     }
     let user_info = match fetch_oauth_user_info(&state, &credentials, access_token).await {
         Ok(info) => info,
-        Err(detail) => {
-            return (StatusCode::BAD_REQUEST, Json(json!({ "detail": detail }))).into_response();
-        }
+        Err(detail) => return error_response(StatusCode::BAD_REQUEST, detail),
     };
     let open_id = user_info
         .get("open_id")
@@ -1576,11 +979,10 @@ async fn oauth_callback(
         .to_string();
     let avatar_url = extract_oauth_avatar_url(&user_info);
     if open_id.is_empty() {
-        return (
+        return error_response(
             StatusCode::BAD_REQUEST,
-            Json(json!({ "detail": "获取飞书用户信息失败。" })),
-        )
-            .into_response();
+            "获取飞书用户信息失败。".to_string(),
+        );
     }
 
     let mut matched_user_id: Option<i64> = sqlx::query_scalar(
@@ -1617,15 +1019,14 @@ async fn oauth_callback(
                 .execute(pool)
                 .await;
         }
-        let username: String = sqlx::query_scalar(
-            "SELECT username FROM public.users_user WHERE id = $1 LIMIT 1",
-        )
-        .bind(existing_id)
-        .fetch_optional(pool)
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or_default();
+        let username: String =
+            sqlx::query_scalar("SELECT username FROM public.users_user WHERE id = $1 LIMIT 1")
+                .bind(existing_id)
+                .fetch_optional(pool)
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or_default();
         (existing_id, username)
     } else {
         let short_id: String = open_id.chars().take(8).collect();
@@ -1662,13 +1063,12 @@ async fn oauth_callback(
         .fetch_one(pool)
         .await
         {
-            Ok(id) => id,
+            Ok(identifier) => identifier,
             Err(error) => {
-                return (
+                return error_response(
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({ "detail": format!("飞书登录失败：{error}") })),
-                )
-                    .into_response();
+                    format!("飞书登录失败：{error}"),
+                );
             }
         };
         (created_id, candidate)
@@ -1684,7 +1084,12 @@ async fn oauth_callback(
     .await
     .ok()
     .flatten();
-    let extra = build_token_extra(&state, &token_data, existing_extra.as_ref(), &credentials).await;
+    let extra = match build_token_extra(&state, &token_data, existing_extra.as_ref(), &credentials)
+        .await
+    {
+        Ok(value) => value,
+        Err(error) => return error_response(StatusCode::BAD_GATEWAY, error),
+    };
 
     let _ = sqlx::query(
         "INSERT INTO public.users_externaluseridentity
@@ -1708,6 +1113,8 @@ async fn oauth_callback(
     .execute(pool)
     .await;
 
+    trigger_host_avatar_sync_if_empty(&state, user_id, &avatar_url).await;
+
     match issue_jwt_pair(user_id, &state.jwt_secret) {
         Ok((access, refresh)) => Json(json!({
             "access": access,
@@ -1719,11 +1126,7 @@ async fn oauth_callback(
             }
         }))
         .into_response(),
-        Err(error) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "detail": error })),
-        )
-            .into_response(),
+        Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, error),
     }
 }
 
@@ -1732,179 +1135,184 @@ async fn bind_account(
     headers: HeaderMap,
     Json(payload): Json<Value>,
 ) -> Response {
-    if let Some(pool) = &state.pool {
-        let Some(user_id) = caller_user_id_opt(&headers) else {
-            return (
-                StatusCode::UNAUTHORIZED,
-                Json(json!({ "detail": "请先登录。" })),
-            )
-                .into_response();
-        };
-        let code = payload
-            .get("code")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim();
-        if code.is_empty() {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "detail": "缺少授权码 code。" })),
-            )
-                .into_response();
-        }
-        let oauth_state = payload
-            .get("state")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim();
-        let mut effective_project_id = parse_optional_i64(payload.get("project_id"));
-        if !oauth_state.is_empty() {
-            if let Some((_, pending)) = state.bind_states.remove(oauth_state) {
-                if pending.user_id != user_id {
-                    return (
-                        StatusCode::BAD_REQUEST,
-                        Json(json!({ "detail": "飞书绑定状态与当前登录用户不匹配，请重新发起绑定。" })),
-                    )
-                        .into_response();
-                }
-                if pending.expires_at >= Utc::now() && pending.project_id.is_some() {
-                    effective_project_id = pending.project_id;
-                }
-            }
-        }
-        if let Some(project_id) = effective_project_id {
-            let role = caller_role(&headers);
-            if let Err(error) = verify_project_access(pool, user_id, &role, project_id).await {
-                return (StatusCode::BAD_REQUEST, Json(json!({ "detail": error }))).into_response();
-            }
-        }
-
-        let credentials = resolve_effective_credentials(&state, effective_project_id).await;
-        let token_data = match exchange_oauth_code(&state, &credentials, code).await {
-            Ok(data) => data,
-            Err(detail) => {
-                return (StatusCode::BAD_REQUEST, Json(json!({ "detail": detail }))).into_response();
-            }
-        };
-        let access_token = token_data
-            .get("access_token")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim();
-        if access_token.is_empty() {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "detail": "获取飞书访问令牌失败。" })),
-            )
-                .into_response();
-        }
-        let user_info = match fetch_oauth_user_info(&state, &credentials, access_token).await {
-            Ok(info) => info,
-            Err(detail) => {
-                return (StatusCode::BAD_REQUEST, Json(json!({ "detail": detail }))).into_response();
-            }
-        };
-        let open_id = user_info
+    let caller = match require_authenticated_caller(&headers) {
+        Ok(context) => context,
+        Err((status, message)) => return error_response(status, message),
+    };
+    let Some(pool) = &state.pool else {
+        let open_id = payload
             .get("open_id")
             .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        let union_id = user_info
-            .get("union_id")
+            .unwrap_or("ou_bound");
+        let avatar_url = payload
+            .get("avatar_url")
             .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        let name = user_info
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        let avatar_url = extract_oauth_avatar_url(&user_info);
-        if open_id.is_empty() {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "detail": "获取飞书用户 open_id 失败。" })),
-            )
-                .into_response();
-        }
-        let conflict: Option<i64> = sqlx::query_scalar(
-            "SELECT id::bigint FROM public.users_externaluseridentity
-             WHERE provider = $1 AND scope = $2 AND external_id = $3 AND user_id <> $4
-             LIMIT 1",
-        )
-        .bind(PLUGIN_ID)
-        .bind(&credentials.identity_scope)
-        .bind(&open_id)
-        .bind(user_id)
-        .fetch_optional(pool)
-        .await
-        .ok()
-        .flatten();
-        if conflict.is_some() {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "detail": "该飞书账号已绑定其他用户。" })),
-            )
-                .into_response();
-        }
-        let existing_extra: Option<Value> = sqlx::query_scalar(
-            "SELECT extra FROM public.users_externaluseridentity
-             WHERE user_id = $1 AND provider = $2 AND scope = $3 LIMIT 1",
-        )
-        .bind(user_id)
-        .bind(PLUGIN_ID)
-        .bind(&credentials.identity_scope)
-        .fetch_optional(pool)
-        .await
-        .ok()
-        .flatten();
-        let extra =
-            build_token_extra(&state, &token_data, existing_extra.as_ref(), &credentials).await;
-
-        let _ = sqlx::query(
-            "INSERT INTO public.users_externaluseridentity
-             (user_id, provider, scope, external_id, union_id, display_name, avatar_url, extra, created_at, updated_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW(), NOW())
-             ON CONFLICT (user_id, provider, scope) DO UPDATE
-             SET external_id = EXCLUDED.external_id,
-                 union_id = EXCLUDED.union_id,
-                 display_name = EXCLUDED.display_name,
-                 avatar_url = EXCLUDED.avatar_url,
-                 extra = EXCLUDED.extra,
-                 updated_at = NOW()",
-        )
-        .bind(user_id)
-        .bind(PLUGIN_ID)
-        .bind(&credentials.identity_scope)
-        .bind(&open_id)
-        .bind(&union_id)
-        .bind(&name)
-        .bind(&avatar_url)
-        .bind(&extra)
-        .execute(pool)
-        .await;
-
-        return Json(json!({
-            "message": "飞书账号绑定成功",
-            "feishu_name": name,
+            .unwrap_or("");
+        let record = json!({
+            "user_id": caller.user_id,
+            "bound": true,
             "open_id": open_id,
-            "project_id": effective_project_id
-        }))
-        .into_response();
+            "feishu_name": payload.get("feishu_name").and_then(Value::as_str).unwrap_or(&caller.username),
+            "feishu_avatar_url": avatar_url,
+            "extra": payload.get("extra").cloned().unwrap_or_else(|| json!({})),
+            "updated_at": Utc::now()
+        });
+        state
+            .bindings
+            .insert(caller.user_id.to_string(), record.clone());
+        trigger_host_avatar_sync_if_empty(&state, caller.user_id, avatar_url).await;
+        return Json(record).into_response();
+    };
+
+    let code = payload
+        .get("code")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if code.is_empty() {
+        return error_response(StatusCode::BAD_REQUEST, "缺少授权码 code。".to_string());
+    }
+    let oauth_state = payload
+        .get("state")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let mut effective_project_id = parse_optional_i64(payload.get("project_id"));
+    if !oauth_state.is_empty() {
+        if let Some((_, pending)) = state.bind_states.remove(oauth_state) {
+            if pending.user_id != caller.user_id {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    "飞书绑定状态与当前登录用户不匹配，请重新发起绑定。".to_string(),
+                );
+            }
+            if pending.expires_at >= Utc::now() && pending.project_id.is_some() {
+                effective_project_id = pending.project_id;
+            }
+        }
+    }
+    if let Some(project_id) = effective_project_id {
+        if let Err((status, message)) =
+            verify_project_role(Some(pool), &caller, project_id, "REPORTER").await
+        {
+            return error_response(status, message);
+        }
     }
 
-    let user = caller_user(&headers);
-    let record = json!({
-        "user_id": user,
-        "bound": true,
-        "open_id": payload.get("open_id").and_then(Value::as_str).unwrap_or("ou_bound"),
-        "updated_at": Utc::now()
-    });
-    state.bindings.insert(user, record.clone());
-    Json(record).into_response()
+    let credentials = resolve_effective_credentials(&state, effective_project_id).await;
+    let token_data = match exchange_oauth_code(&state, &credentials, code).await {
+        Ok(data) => data,
+        Err(detail) => return error_response(StatusCode::BAD_REQUEST, detail),
+    };
+    let access_token = token_data
+        .get("access_token")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if access_token.is_empty() {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "获取飞书访问令牌失败。".to_string(),
+        );
+    }
+    let user_info = match fetch_oauth_user_info(&state, &credentials, access_token).await {
+        Ok(info) => info,
+        Err(detail) => return error_response(StatusCode::BAD_REQUEST, detail),
+    };
+    let open_id = user_info
+        .get("open_id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let union_id = user_info
+        .get("union_id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let name = user_info
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let avatar_url = extract_oauth_avatar_url(&user_info);
+    if open_id.is_empty() {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "获取飞书用户 open_id 失败。".to_string(),
+        );
+    }
+    let conflict: Option<i64> = sqlx::query_scalar(
+        "SELECT id::bigint FROM public.users_externaluseridentity
+         WHERE provider = $1 AND scope = $2 AND external_id = $3 AND user_id <> $4
+         LIMIT 1",
+    )
+    .bind(PLUGIN_ID)
+    .bind(&credentials.identity_scope)
+    .bind(&open_id)
+    .bind(caller.user_id)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten();
+    if conflict.is_some() {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "该飞书账号已绑定其他用户。".to_string(),
+        );
+    }
+    let existing_extra: Option<Value> = sqlx::query_scalar(
+        "SELECT extra FROM public.users_externaluseridentity
+         WHERE user_id = $1 AND provider = $2 AND scope = $3 LIMIT 1",
+    )
+    .bind(caller.user_id)
+    .bind(PLUGIN_ID)
+    .bind(&credentials.identity_scope)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten();
+    let extra = match build_token_extra(&state, &token_data, existing_extra.as_ref(), &credentials)
+        .await
+    {
+        Ok(value) => value,
+        Err(error) => return error_response(StatusCode::BAD_GATEWAY, error),
+    };
+
+    let _ = sqlx::query(
+        "INSERT INTO public.users_externaluseridentity
+         (user_id, provider, scope, external_id, union_id, display_name, avatar_url, extra, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW(), NOW())
+         ON CONFLICT (user_id, provider, scope) DO UPDATE
+         SET external_id = EXCLUDED.external_id,
+             union_id = EXCLUDED.union_id,
+             display_name = EXCLUDED.display_name,
+             avatar_url = EXCLUDED.avatar_url,
+             extra = EXCLUDED.extra,
+             updated_at = NOW()",
+    )
+    .bind(caller.user_id)
+    .bind(PLUGIN_ID)
+    .bind(&credentials.identity_scope)
+    .bind(&open_id)
+    .bind(&union_id)
+    .bind(&name)
+    .bind(&avatar_url)
+    .bind(&extra)
+    .execute(pool)
+    .await;
+
+    trigger_host_avatar_sync_if_empty(&state, caller.user_id, &avatar_url).await;
+
+    Json(json!({
+        "message": "飞书账号绑定成功",
+        "feishu_name": name,
+        "open_id": open_id,
+        "project_id": effective_project_id
+    }))
+    .into_response()
 }
 
 async fn unbind_account(
@@ -1912,48 +1320,43 @@ async fn unbind_account(
     headers: HeaderMap,
     payload: Option<Json<Value>>,
 ) -> Response {
-    if let Some(pool) = &state.pool {
-        let Some(user_id) = caller_user_id_opt(&headers) else {
-            return (
-                StatusCode::UNAUTHORIZED,
-                Json(json!({ "detail": "请先登录。" })),
-            )
-                .into_response();
-        };
-        let project_id = payload
-            .as_ref()
-            .and_then(|body| parse_optional_i64(body.0.get("project_id")));
-        if let Some(pid) = project_id {
-            let role = caller_role(&headers);
-            if let Err(error) = verify_project_access(pool, user_id, &role, pid).await {
-                return (StatusCode::FORBIDDEN, Json(json!({ "detail": error }))).into_response();
-            }
+    let caller = match require_authenticated_caller(&headers) {
+        Ok(context) => context,
+        Err((status, message)) => return error_response(status, message),
+    };
+    let Some(pool) = &state.pool else {
+        state.bindings.remove(&caller.user_id.to_string());
+        return Json(json!({ "ok": true, "bound": false })).into_response();
+    };
+    let project_id = payload
+        .as_ref()
+        .and_then(|body| parse_optional_i64(body.0.get("project_id")));
+    if let Some(pid) = project_id {
+        if let Err((status, message)) =
+            verify_project_role(Some(pool), &caller, pid, "REPORTER").await
+        {
+            return error_response(status, message);
         }
-        let credentials = resolve_effective_credentials(&state, project_id).await;
-        let deleted = sqlx::query(
-            "DELETE FROM public.users_externaluseridentity
-             WHERE user_id = $1 AND provider = $2 AND scope = $3",
-        )
-        .bind(user_id)
-        .bind(PLUGIN_ID)
-        .bind(&credentials.identity_scope)
-        .execute(pool)
-        .await
-        .map(|result| result.rows_affected())
-        .unwrap_or(0);
-        if deleted == 0 {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "detail": "当前尚未绑定飞书账号。" })),
-            )
-                .into_response();
-        }
-        return Json(json!({ "message": "飞书账号已解绑" })).into_response();
     }
-
-    let user = caller_user(&headers);
-    state.bindings.remove(&user);
-    Json(json!({ "ok": true, "bound": false })).into_response()
+    let credentials = resolve_effective_credentials(&state, project_id).await;
+    let deleted = sqlx::query(
+        "DELETE FROM public.users_externaluseridentity
+         WHERE user_id = $1 AND provider = $2 AND scope = $3",
+    )
+    .bind(caller.user_id)
+    .bind(PLUGIN_ID)
+    .bind(&credentials.identity_scope)
+    .execute(pool)
+    .await
+    .map(|result| result.rows_affected())
+    .unwrap_or(0);
+    if deleted == 0 {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "当前尚未绑定飞书账号。".to_string(),
+        );
+    }
+    Json(json!({ "message": "飞书账号已解绑" })).into_response()
 }
 
 #[derive(Deserialize)]
@@ -1967,70 +1370,50 @@ async fn get_bind_status(
     headers: HeaderMap,
     Query(query): Query<OptionalProjectQuery>,
 ) -> Response {
-    if let Some(pool) = &state.pool {
-        let Some(user_id) = caller_user_id_opt(&headers) else {
-            return (
-                StatusCode::UNAUTHORIZED,
-                Json(json!({ "detail": "请先登录。" })),
-            )
-                .into_response();
+    let caller = match require_authenticated_caller(&headers) {
+        Ok(context) => context,
+        Err((status, message)) => return error_response(status, message),
+    };
+    let project_id = match resolve_optional_project_for_caller(
+        &state,
+        &caller,
+        query.project_id.as_deref(),
+        "REPORTER",
+    )
+    .await
+    {
+        Ok(identifier) => identifier,
+        Err((status, message)) => return error_response(status, message),
+    };
+    let Some(pool) = &state.pool else {
+        return match state.bindings.get(&caller.user_id.to_string()) {
+            Some(record) => Json(record.clone()).into_response(),
+            None => Json(json!({ "bound": false })).into_response(),
         };
-        let project_id = match query
-            .project_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-        {
-            Some(raw) => match raw.parse::<i64>() {
-                Ok(parsed_id) => {
-                    let role = caller_role(&headers);
-                    if let Err(error) = verify_project_access(pool, user_id, &role, parsed_id).await
-                    {
-                        return (StatusCode::FORBIDDEN, Json(json!({ "detail": error })))
-                            .into_response();
-                    }
-                    Some(parsed_id)
-                }
-                Err(_) => {
-                    return (
-                        StatusCode::FORBIDDEN,
-                        Json(json!({ "detail": "请指定有效的项目 ID。" })),
-                    )
-                        .into_response();
-                }
-            },
-            None => None,
-        };
-        let credentials = resolve_effective_credentials(&state, project_id).await;
-        let configured = !credentials.app_id.is_empty()
-            && !credentials.app_secret.is_empty()
-            && !credentials.redirect_uri.is_empty();
-        let identity = load_user_identity(pool, user_id, &credentials.identity_scope).await;
-        return Json(serialize_feishu_binding(
-            identity.as_ref(),
-            None,
-            configured,
-            &credentials.domain,
-            &credentials.app_id,
-        ))
-        .into_response();
-    }
-
-    let user = caller_user(&headers);
-    match state.bindings.get(&user) {
-        Some(record) => Json(record.clone()).into_response(),
-        None => Json(json!({ "bound": false })).into_response(),
-    }
+    };
+    let credentials = resolve_effective_credentials(&state, project_id).await;
+    let configured = is_effective_oauth_configured(&credentials);
+    let identity = load_user_identity(pool, caller.user_id, &credentials.identity_scope).await;
+    Json(serialize_feishu_binding(
+        identity.as_ref(),
+        None,
+        configured,
+        &credentials.domain,
+        &credentials.app_id,
+    ))
+    .into_response()
 }
 
 async fn list_accounts(
     State(state): State<Arc<LarkPluginState>>,
     headers: HeaderMap,
 ) -> Response {
+    let caller = match require_authenticated_caller(&headers) {
+        Ok(context) => context,
+        Err((status, message)) => return error_response(status, message),
+    };
     let global_credentials = load_global_credentials(&state).await;
-    let global_configured = !global_credentials.app_id.is_empty()
-        && !global_credentials.app_secret.is_empty()
-        && !global_credentials.redirect_uri.is_empty();
+    let global_configured = is_effective_oauth_configured(&global_credentials);
 
     let Some(pool) = &state.pool else {
         return Json(json!({
@@ -2046,15 +1429,7 @@ async fn list_accounts(
         .into_response();
     };
 
-    let Some(user_id) = caller_user_id_opt(&headers) else {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({ "detail": "请先登录。" })),
-        )
-            .into_response();
-    };
-
-    let global_identity = load_user_identity(pool, user_id, "").await;
+    let global_identity = load_user_identity(pool, caller.user_id, "").await;
     let global_binding = serialize_feishu_binding(
         global_identity.as_ref(),
         None,
@@ -2063,8 +1438,7 @@ async fn list_accounts(
         &global_credentials.app_id,
     );
 
-    let role = caller_role(&headers);
-    let projects = list_accessible_projects(pool, user_id, &role).await;
+    let projects = list_accessible_projects(pool, caller.user_id, &caller.role).await;
     let mut project_bindings = Vec::new();
     if !projects.is_empty() {
         let scoped_rows = sqlx::query(
@@ -2072,7 +1446,7 @@ async fn list_accounts(
              FROM public.users_externaluseridentity
              WHERE user_id = $1 AND provider = $2 AND scope <> '' AND external_id <> ''",
         )
-        .bind(user_id)
+        .bind(caller.user_id)
         .bind(PLUGIN_ID)
         .fetch_all(pool)
         .await
@@ -2080,9 +1454,9 @@ async fn list_accounts(
         let mut identities_by_project: HashMap<i64, IdentityRow> = HashMap::new();
         for row in scoped_rows {
             let scope: String = row.try_get("scope").unwrap_or_default();
-            if let Some(pid) = parse_project_id_from_scope(&scope) {
+            if let Some(project_id) = parse_project_id_from_scope(&scope) {
                 identities_by_project.insert(
-                    pid,
+                    project_id,
                     IdentityRow {
                         scope,
                         external_id: row.try_get("external_id").unwrap_or_default(),
@@ -2148,225 +1522,15 @@ async fn get_avatar(
     headers: HeaderMap,
     Query(query): Query<AvatarQuery>,
 ) -> Response {
+    let caller = match require_authenticated_caller(&headers) {
+        Ok(context) => context,
+        Err((status, message)) => return error_response(status, message),
+    };
     let refresh = parse_bool_flag(query.refresh.as_deref());
-    let global_credentials = load_global_credentials(&state).await;
-
-    let Some(pool) = &state.pool else {
-        let configured =
-            !global_credentials.app_id.is_empty() && !global_credentials.app_secret.is_empty();
-        return Json(json!({
-            "available": false,
-            "bound": false,
-            "configured": configured,
-            "preview_url": "",
-            "feishu_name": "",
-            "open_id": "",
-            "reason": if configured { "请先绑定飞书账号" } else { "飞书应用尚未配置" },
-            "avatar_url": ""
-        }))
-        .into_response();
-    };
-
-    let Some(user_id) = caller_user_id_opt(&headers) else {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({ "detail": "请先登录。" })),
-        )
-            .into_response();
-    };
-
-    let mut identity = load_user_identity(pool, user_id, "").await;
-    let mut credentials = global_credentials;
-    if identity.is_none() {
-        if let Ok(Some(row)) = sqlx::query(
-            "SELECT scope, external_id, union_id, display_name, avatar_url, extra, updated_at
-             FROM public.users_externaluseridentity
-             WHERE user_id = $1 AND provider = $2 AND external_id <> ''
-             ORDER BY id ASC
-             LIMIT 1",
-        )
-        .bind(user_id)
-        .bind(PLUGIN_ID)
-        .fetch_optional(pool)
-        .await
-        {
-            let scope: String = row.try_get("scope").unwrap_or_default();
-            if let Some(project_id) = parse_project_id_from_scope(&scope) {
-                credentials = resolve_effective_credentials(&state, Some(project_id)).await;
-            }
-            identity = Some(IdentityRow {
-                scope,
-                external_id: row.try_get("external_id").unwrap_or_default(),
-                union_id: row.try_get("union_id").unwrap_or_default(),
-                display_name: row.try_get("display_name").unwrap_or_default(),
-                avatar_url: row.try_get("avatar_url").unwrap_or_default(),
-                extra: row.try_get("extra").unwrap_or_else(|_| json!({})),
-                updated_at: row
-                    .try_get::<DateTime<Utc>, _>("updated_at")
-                    .unwrap_or_else(|_| Utc::now()),
-            });
-        }
+    match fetch_feishu_user_avatar_payload(&state, caller.user_id, refresh).await {
+        Ok(payload) => Json(payload).into_response(),
+        Err((status, message)) => error_response(status, message),
     }
-
-    let app_configured = !credentials.app_id.is_empty() && !credentials.app_secret.is_empty();
-    let (mut available, bound, configured, mut preview_url, mut feishu_name, open_id, reason) =
-        if let Some(ref record) = identity {
-            (
-                true,
-                true,
-                app_configured || !record.avatar_url.trim().is_empty(),
-                record.avatar_url.trim().to_string(),
-                record.display_name.trim().to_string(),
-                record.external_id.trim().to_string(),
-                String::new(),
-            )
-        } else if !app_configured {
-            (
-                false,
-                false,
-                false,
-                String::new(),
-                String::new(),
-                String::new(),
-                "飞书应用尚未配置".to_string(),
-            )
-        } else {
-            let user_email: String = sqlx::query_scalar(
-                "SELECT COALESCE(email, '') FROM public.users_user WHERE id = $1 LIMIT 1",
-            )
-            .bind(user_id)
-            .fetch_optional(pool)
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or_default();
-            let normalized_email = user_email.trim().to_ascii_lowercase();
-            let matched_open_id = if !normalized_email.is_empty() && credentials.auto_match_email {
-                resolve_open_ids_by_emails(&state, &credentials, &[normalized_email.clone()])
-                    .await
-                    .remove(&normalized_email)
-                    .unwrap_or_default()
-            } else {
-                String::new()
-            };
-            if !matched_open_id.is_empty() {
-                (
-                    true,
-                    false,
-                    true,
-                    String::new(),
-                    String::new(),
-                    matched_open_id,
-                    String::new(),
-                )
-            } else {
-                (
-                    false,
-                    false,
-                    true,
-                    String::new(),
-                    String::new(),
-                    String::new(),
-                    "请先绑定飞书账号".to_string(),
-                )
-            }
-        };
-
-    if refresh {
-        let mut fetched_avatar = String::new();
-        if let Some(ref record) = identity {
-            if let Some(encrypted_access) = record
-                .extra
-                .get("access_token_encrypted")
-                .and_then(Value::as_str)
-            {
-                let access_token = decrypt_via_host(&state, encrypted_access).await;
-                if !access_token.is_empty() {
-                    if let Ok(info) =
-                        fetch_oauth_user_info(&state, &credentials, &access_token).await
-                    {
-                        fetched_avatar = extract_oauth_avatar_url(&info);
-                        if let Some(name) = info
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|value| !value.is_empty())
-                        {
-                            feishu_name = name.to_string();
-                        }
-                    }
-                }
-            }
-        }
-        if fetched_avatar.is_empty() && !open_id.is_empty() {
-            if let Ok(token) = get_tenant_access_token(&state, &credentials, false).await {
-                if let Ok(response) = state
-                    .http_client
-                    .get(format!(
-                        "{}/contact/v3/users/{open_id}",
-                        credentials.endpoints.open_base_url
-                    ))
-                    .query(&[("user_id_type", "open_id")])
-                    .header("Authorization", format!("Bearer {token}"))
-                    .send()
-                    .await
-                {
-                    if let Ok(data) = response.json::<Value>().await {
-                        if data.get("code").and_then(Value::as_i64) == Some(0) {
-                            if let Some(user_data) = data.pointer("/data/user") {
-                                fetched_avatar =
-                                    extract_avatar_url_from_value(user_data.get("avatar"));
-                                if let Some(name) = user_data
-                                    .get("name")
-                                    .and_then(Value::as_str)
-                                    .map(str::trim)
-                                    .filter(|value| !value.is_empty())
-                                {
-                                    feishu_name = name.to_string();
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if !fetched_avatar.is_empty() {
-            preview_url = fetched_avatar.clone();
-            available = true;
-            if let Some(ref record) = identity {
-                let _ = sqlx::query(
-                    "UPDATE public.users_externaluseridentity
-                     SET avatar_url = $4, display_name = COALESCE(NULLIF($5, ''), display_name), updated_at = NOW()
-                     WHERE user_id = $1 AND provider = $2 AND scope = $3",
-                )
-                .bind(user_id)
-                .bind(PLUGIN_ID)
-                .bind(&record.scope)
-                .bind(&fetched_avatar)
-                .bind(&feishu_name)
-                .execute(pool)
-                .await;
-            }
-        } else if preview_url.is_empty() {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "detail": "未能从飞书获取到头像地址，请先绑定飞书账号或检查应用通讯录权限。" })),
-            )
-                .into_response();
-        }
-    }
-
-    Json(json!({
-        "available": available,
-        "bound": bound,
-        "configured": configured,
-        "preview_url": preview_url,
-        "feishu_name": feishu_name,
-        "open_id": open_id,
-        "reason": reason,
-        "avatar_url": preview_url
-    }))
-    .into_response()
 }
 
 async fn login_status(State(state): State<Arc<LarkPluginState>>) -> Json<Value> {
@@ -2391,10 +1555,7 @@ fn normalize_gateway_app_status(raw: &Value) -> Value {
     })
 }
 
-async fn fetch_worker_status_payload(
-    state: &LarkPluginState,
-    project_id: Option<i64>,
-) -> Value {
+async fn fetch_worker_status_payload(state: &LarkPluginState, project_id: Option<i64>) -> Value {
     let credentials = resolve_effective_credentials(state, project_id).await;
     let gateway = load_gateway_service(state).await;
     let managed_service = gateway.to_meta_json();
@@ -2486,6 +1647,7 @@ async fn fetch_worker_status_payload(
     };
 
     json!({
+        "configured": !credentials.app_id.is_empty() && !credentials.app_secret.is_empty(),
         "source": credentials.source,
         "domain": credentials.domain,
         "app_id": credentials.app_id,
@@ -2500,33 +1662,20 @@ async fn worker_status(
     headers: HeaderMap,
     Query(query): Query<OptionalProjectQuery>,
 ) -> Response {
-    let project_id = match query
-        .project_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
+    let caller = match require_authenticated_caller(&headers) {
+        Ok(context) => context,
+        Err((status, message)) => return error_response(status, message),
+    };
+    let project_id = match resolve_optional_project_for_caller(
+        &state,
+        &caller,
+        query.project_id.as_deref(),
+        "REPORTER",
+    )
+    .await
     {
-        Some(raw) => match raw.parse::<i64>() {
-            Ok(parsed_id) => {
-                if let (Some(pool), Some(user_id)) = (&state.pool, caller_user_id_opt(&headers)) {
-                    let role = caller_role(&headers);
-                    if let Err(error) = verify_project_access(pool, user_id, &role, parsed_id).await
-                    {
-                        return (StatusCode::FORBIDDEN, Json(json!({ "detail": error })))
-                            .into_response();
-                    }
-                }
-                Some(parsed_id)
-            }
-            Err(_) => {
-                return (
-                    StatusCode::FORBIDDEN,
-                    Json(json!({ "detail": "请指定有效的项目 ID。" })),
-                )
-                    .into_response();
-            }
-        },
-        None => None,
+        Ok(identifier) => identifier,
+        Err((status, message)) => return error_response(status, message),
     };
     Json(fetch_worker_status_payload(&state, project_id).await).into_response()
 }
@@ -2536,38 +1685,24 @@ async fn list_bound_users(
     headers: HeaderMap,
     Query(query): Query<OptionalProjectQuery>,
 ) -> Response {
+    let caller = match require_authenticated_caller(&headers) {
+        Ok(context) => context,
+        Err((status, message)) => return error_response(status, message),
+    };
+    let project_id = match resolve_optional_project_for_caller(
+        &state,
+        &caller,
+        query.project_id.as_deref(),
+        "REPORTER",
+    )
+    .await
+    {
+        Ok(identifier) => identifier,
+        Err((status, message)) => return error_response(status, message),
+    };
     let Some(pool) = &state.pool else {
         let items: Vec<Value> = state.bindings.iter().map(|entry| entry.clone()).collect();
         return Json(Value::Array(items)).into_response();
-    };
-
-    let project_id = match query
-        .project_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        Some(raw) => match raw.parse::<i64>() {
-            Ok(parsed_id) => {
-                if let Some(user_id) = caller_user_id_opt(&headers) {
-                    let role = caller_role(&headers);
-                    if let Err(error) = verify_project_access(pool, user_id, &role, parsed_id).await
-                    {
-                        return (StatusCode::FORBIDDEN, Json(json!({ "detail": error })))
-                            .into_response();
-                    }
-                }
-                Some(parsed_id)
-            }
-            Err(_) => {
-                return (
-                    StatusCode::FORBIDDEN,
-                    Json(json!({ "detail": "请指定有效的项目 ID。" })),
-                )
-                    .into_response();
-            }
-        },
-        None => None,
     };
 
     let credentials = resolve_effective_credentials(&state, project_id).await;
@@ -2606,14 +1741,14 @@ async fn list_bound_users(
     let mut bound_ids = HashSet::new();
     let mut items: Vec<(String, String, i64, Value)> = Vec::new();
     for row in rows {
-        let id: i64 = row.try_get("id").unwrap_or_default();
+        let identifier: i64 = row.try_get("id").unwrap_or_default();
         let username: String = row.try_get("username").unwrap_or_default();
         let first_name: String = row.try_get("first_name").unwrap_or_default();
         let feishu_name: String = row.try_get("feishu_name").unwrap_or_default();
         let feishu_openid: String = row.try_get("feishu_openid").unwrap_or_default();
         let avatar_file: String = row.try_get("avatar_file").unwrap_or_default();
         let identity_avatar_url: String = row.try_get("identity_avatar_url").unwrap_or_default();
-        let user_avatar = build_user_avatar_url(id, &avatar_file);
+        let user_avatar = build_user_avatar_url(identifier, &avatar_file);
         let avatar_url = if !user_avatar.is_empty() {
             user_avatar
         } else {
@@ -2624,13 +1759,13 @@ async fn list_bound_users(
         } else {
             username.to_lowercase()
         };
-        bound_ids.insert(id);
+        bound_ids.insert(identifier);
         items.push((
             sort_primary,
             username.to_lowercase(),
-            id,
+            identifier,
             json!({
-                "id": id,
+                "id": identifier,
                 "username": username,
                 "first_name": first_name,
                 "feishu_name": feishu_name,
@@ -2641,7 +1776,10 @@ async fn list_bound_users(
         ));
     }
 
-    if credentials.auto_match_email && !credentials.app_id.is_empty() && !credentials.app_secret.is_empty() {
+    if credentials.auto_match_email
+        && !credentials.app_id.is_empty()
+        && !credentials.app_secret.is_empty()
+    {
         let candidate_rows = if let Some(pid) = project_id {
             sqlx::query(
                 "SELECT u.id::bigint AS id, u.username, u.first_name, u.email, u.avatar_file
@@ -2665,8 +1803,8 @@ async fn list_bound_users(
         };
         let mut email_to_user: HashMap<String, (i64, String, String, String)> = HashMap::new();
         for row in candidate_rows {
-            let id: i64 = row.try_get("id").unwrap_or_default();
-            if bound_ids.contains(&id) {
+            let identifier: i64 = row.try_get("id").unwrap_or_default();
+            if bound_ids.contains(&identifier) {
                 continue;
             }
             let email: String = row.try_get("email").unwrap_or_default();
@@ -2675,7 +1813,7 @@ async fn list_bound_users(
                 email_to_user.insert(
                     normalized,
                     (
-                        id,
+                        identifier,
                         row.try_get("username").unwrap_or_default(),
                         row.try_get("first_name").unwrap_or_default(),
                         row.try_get("avatar_file").unwrap_or_default(),
@@ -2687,19 +1825,21 @@ async fn list_bound_users(
             let emails: Vec<String> = email_to_user.keys().cloned().collect();
             let matched = resolve_open_ids_by_emails(&state, &credentials, &emails).await;
             for (email, open_id) in matched {
-                if let Some((id, username, first_name, avatar_file)) = email_to_user.get(&email) {
+                if let Some((identifier, username, first_name, avatar_file)) =
+                    email_to_user.get(&email)
+                {
                     let feishu_name = if !first_name.is_empty() {
                         first_name.clone()
                     } else {
                         username.clone()
                     };
-                    let avatar_url = build_user_avatar_url(*id, avatar_file);
+                    let avatar_url = build_user_avatar_url(*identifier, avatar_file);
                     items.push((
                         feishu_name.to_lowercase(),
                         username.to_lowercase(),
-                        *id,
+                        *identifier,
                         json!({
-                            "id": id,
+                            "id": identifier,
                             "username": username,
                             "first_name": first_name,
                             "feishu_name": feishu_name,
@@ -2723,300 +1863,6 @@ async fn list_bound_users(
     Json(Value::Array(serialized)).into_response()
 }
 
-fn normalize_directory_users(raw_items: &[Value]) -> Vec<Value> {
-    let mut output = Vec::new();
-    let mut seen = HashSet::new();
-    for item in raw_items {
-        let open_id = item
-            .get("open_id")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim();
-        if open_id.is_empty() || !seen.insert(open_id.to_string()) {
-            continue;
-        }
-        let name = item
-            .get("name")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .unwrap_or(open_id);
-        let avatar_url = extract_avatar_url_from_value(
-            item.get("avatar").or_else(|| item.get("avatar_url")),
-        );
-        let mut entry = serde_json::Map::new();
-        entry.insert("open_id".to_string(), json!(open_id));
-        entry.insert("name".to_string(), json!(name));
-        if !avatar_url.is_empty() {
-            entry.insert("avatar_url".to_string(), json!(avatar_url));
-        }
-        output.push(Value::Object(entry));
-    }
-    output
-}
-
-async fn fetch_users_by_department(
-    state: &LarkPluginState,
-    base_url: &str,
-    token: &str,
-    department_id: &str,
-    department_id_type: Option<&str>,
-) -> Result<Vec<Value>, Value> {
-    let mut all_users = Vec::new();
-    let mut page_token: Option<String> = None;
-    loop {
-        let mut query_params = vec![
-            ("department_id", department_id.to_string()),
-            ("page_size", "50".to_string()),
-            ("user_id_type", "open_id".to_string()),
-            ("fetch_child", "true".to_string()),
-        ];
-        if let Some(id_type) = department_id_type {
-            query_params.push(("department_id_type", id_type.to_string()));
-        }
-        if let Some(ref next_token) = page_token {
-            query_params.push(("page_token", next_token.clone()));
-        }
-        let response = state
-            .http_client
-            .get(format!("{base_url}/contact/v3/users/find_by_department"))
-            .header("Authorization", format!("Bearer {token}"))
-            .query(&query_params)
-            .send()
-            .await
-            .map_err(|error| json!({ "code": -1, "msg": error.to_string() }))?;
-        let data: Value = response
-            .json()
-            .await
-            .map_err(|error| json!({ "code": -1, "msg": error.to_string() }))?;
-        if data.get("code").and_then(Value::as_i64) != Some(0) {
-            return Err(data);
-        }
-        if let Some(items) = data.pointer("/data/items").and_then(Value::as_array) {
-            all_users.extend(normalize_directory_users(items));
-        }
-        if data.pointer("/data/has_more").and_then(Value::as_bool) == Some(true) {
-            let next = data
-                .pointer("/data/page_token")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(str::to_string);
-            if next.is_none() {
-                break;
-            }
-            page_token = next;
-        } else {
-            break;
-        }
-    }
-    Ok(all_users)
-}
-
-async fn fetch_visible_users_payload(
-    state: &LarkPluginState,
-    credentials: &FeishuCredentials,
-    force_refresh: bool,
-) -> Value {
-    if credentials.app_id.is_empty() || credentials.app_secret.is_empty() {
-        return json!({
-            "configured": !credentials.app_id.is_empty(),
-            "users": [],
-            "error": "飞书 App ID 或 App Secret 未配置，请在飞书插件配置页中完成配置。"
-        });
-    }
-    let cache_key = format!("{}:{}", credentials.domain, credentials.app_id);
-    if !force_refresh {
-        if let Some(entry) = state.users_cache.get(&cache_key) {
-            if entry.0 > Utc::now() {
-                return json!({ "configured": true, "users": entry.1 });
-            }
-        }
-    }
-    let token = match get_tenant_access_token(state, credentials, false).await {
-        Ok(token) => token,
-        Err(error) => {
-            return json!({
-                "configured": true,
-                "users": [],
-                "error": error
-            });
-        }
-    };
-    let base_url = credentials.endpoints.open_base_url;
-    match fetch_users_by_department(state, base_url, &token, "0", None).await {
-        Ok(users) => {
-            let normalized = normalize_directory_users(&users);
-            state.users_cache.insert(
-                cache_key,
-                (
-                    Utc::now() + Duration::seconds(USERS_CACHE_TTL_SECONDS),
-                    normalized.clone(),
-                ),
-            );
-            json!({ "configured": true, "users": normalized })
-        }
-        Err(error_data) => {
-            let code = error_data.get("code").and_then(Value::as_i64).unwrap_or(-1);
-            let message = error_data
-                .get("msg")
-                .and_then(Value::as_str)
-                .unwrap_or("未知错误");
-            if code == 99991672 {
-                return json!({
-                    "configured": true,
-                    "users": [],
-                    "error": "飞书应用缺少通讯录权限",
-                    "hint": "请在飞书开放平台开通 contact:contact.base:readonly 或 contact:user.id:readonly 权限，并发布新版本"
-                });
-            }
-            let combined = format!("{code} {message}").to_lowercase();
-            let no_dept = combined.contains("no dept authority")
-                || combined.contains("no department authority")
-                || combined.contains("无部门权限")
-                || combined.contains("部门权限");
-            if !no_dept {
-                return json!({
-                    "configured": true,
-                    "users": [],
-                    "error": message
-                });
-            }
-
-            let scope_response = state
-                .http_client
-                .get(format!("{base_url}/contact/v3/scopes"))
-                .header("Authorization", format!("Bearer {token}"))
-                .send()
-                .await;
-            let scope_data = match scope_response {
-                Ok(response) => response.json::<Value>().await.unwrap_or_else(|_| json!({})),
-                Err(_) => json!({}),
-            };
-            let scope_body = scope_data.get("data").cloned().unwrap_or_else(|| json!({}));
-
-            let mut department_seeds: Vec<(String, &'static str)> = Vec::new();
-            let mut seen_seeds = HashSet::new();
-            if let Ok(dept_response) = state
-                .http_client
-                .get(format!("{base_url}/contact/v3/departments"))
-                .header("Authorization", format!("Bearer {token}"))
-                .query(&[
-                    ("department_id_type", "open_department_id"),
-                    ("fetch_child", "true"),
-                    ("page_size", "50"),
-                ])
-                .send()
-                .await
-            {
-                if let Ok(dept_json) = dept_response.json::<Value>().await {
-                    if dept_json.get("code").and_then(Value::as_i64) == Some(0) {
-                        if let Some(items) =
-                            dept_json.pointer("/data/items").and_then(Value::as_array)
-                        {
-                            let all_ids: HashSet<String> = items
-                                .iter()
-                                .filter_map(|item| {
-                                    item.get("open_department_id")
-                                        .and_then(Value::as_str)
-                                        .map(|text| text.trim().to_string())
-                                        .filter(|text| !text.is_empty())
-                                })
-                                .collect();
-                            for item in items {
-                                let dept_id = item
-                                    .get("open_department_id")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("")
-                                    .trim();
-                                let parent_id = item
-                                    .get("open_parent_department_id")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("")
-                                    .trim();
-                                if !dept_id.is_empty()
-                                    && (parent_id.is_empty() || !all_ids.contains(parent_id))
-                                    && seen_seeds.insert(format!("open_department_id:{dept_id}"))
-                                {
-                                    department_seeds
-                                        .push((dept_id.to_string(), "open_department_id"));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            if department_seeds.is_empty() {
-                for key in [
-                    "open_department_ids",
-                    "authed_open_department_ids",
-                    "department_ids",
-                    "authed_department_ids",
-                ] {
-                    if let Some(array) = scope_body.get(key).and_then(Value::as_array) {
-                        for value in array {
-                            if let Some(dept_id) = value.as_str().map(str::trim).filter(|text| !text.is_empty()) {
-                                let id_type = if dept_id.starts_with("od-")
-                                    || key.contains("open_department")
-                                {
-                                    "open_department_id"
-                                } else {
-                                    "department_id"
-                                };
-                                if seen_seeds.insert(format!("{id_type}:{dept_id}")) {
-                                    department_seeds.push((dept_id.to_string(), id_type));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            let mut merged = Vec::new();
-            for (dept_id, id_type) in department_seeds {
-                if let Ok(scoped_users) =
-                    fetch_users_by_department(state, base_url, &token, &dept_id, Some(id_type))
-                        .await
-                {
-                    merged.extend(scoped_users);
-                }
-            }
-            if merged.is_empty() {
-                for key in ["authed_open_users", "open_users"] {
-                    if let Some(array) = scope_body.get(key).and_then(Value::as_array) {
-                        merged.extend(array.iter().cloned());
-                    }
-                }
-                for key in ["open_ids", "authed_open_ids"] {
-                    if let Some(array) = scope_body.get(key).and_then(Value::as_array) {
-                        for item in array {
-                            if let Some(open_id) = item.as_str().map(str::trim).filter(|text| !text.is_empty()) {
-                                merged.push(json!({ "open_id": open_id, "name": open_id }));
-                            }
-                        }
-                    }
-                }
-            }
-            let normalized = normalize_directory_users(&merged);
-            if !normalized.is_empty() {
-                state.users_cache.insert(
-                    cache_key,
-                    (
-                        Utc::now() + Duration::seconds(USERS_CACHE_TTL_SECONDS),
-                        normalized.clone(),
-                    ),
-                );
-                return json!({ "configured": true, "users": normalized });
-            }
-            json!({
-                "configured": true,
-                "users": [],
-                "error": "当前飞书应用可访问范围内没有可用用户"
-            })
-        }
-    }
-}
-
 #[derive(Deserialize)]
 struct UsersQuery {
     #[serde(default)]
@@ -3030,224 +1876,24 @@ async fn list_users(
     headers: HeaderMap,
     Query(query): Query<UsersQuery>,
 ) -> Response {
-    let project_id = match query
-        .project_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
+    let caller = match require_authenticated_caller(&headers) {
+        Ok(context) => context,
+        Err((status, message)) => return error_response(status, message),
+    };
+    let project_id = match resolve_optional_project_for_caller(
+        &state,
+        &caller,
+        query.project_id.as_deref(),
+        "REPORTER",
+    )
+    .await
     {
-        Some(raw) => match raw.parse::<i64>() {
-            Ok(parsed_id) => {
-                if let (Some(pool), Some(user_id)) = (&state.pool, caller_user_id_opt(&headers)) {
-                    let role = caller_role(&headers);
-                    if let Err(error) = verify_project_access(pool, user_id, &role, parsed_id).await
-                    {
-                        return (StatusCode::FORBIDDEN, Json(json!({ "detail": error })))
-                            .into_response();
-                    }
-                }
-                Some(parsed_id)
-            }
-            Err(_) => {
-                return (
-                    StatusCode::FORBIDDEN,
-                    Json(json!({ "detail": "请指定有效的项目 ID。" })),
-                )
-                    .into_response();
-            }
-        },
-        None => None,
+        Ok(identifier) => identifier,
+        Err((status, message)) => return error_response(status, message),
     };
     let credentials = resolve_effective_credentials(&state, project_id).await;
     let force_refresh = parse_bool_flag(query.refresh.as_deref());
     Json(fetch_visible_users_payload(&state, &credentials, force_refresh).await).into_response()
-}
-
-async fn fetch_visible_chats_payload(
-    state: &LarkPluginState,
-    credentials: &FeishuCredentials,
-    keyword: &str,
-    force_refresh: bool,
-) -> Value {
-    if credentials.app_id.is_empty() || credentials.app_secret.is_empty() {
-        return json!({
-            "configured": false,
-            "chats": [],
-            "error": "飞书 App ID 或 App Secret 未配置。"
-        });
-    }
-    let cache_key = format!("{}:{}", credentials.domain, credentials.app_id);
-    let all_chats = if !force_refresh {
-        state
-            .chats_cache
-            .get(&cache_key)
-            .filter(|entry| entry.0 > Utc::now())
-            .map(|entry| entry.1.clone())
-    } else {
-        None
-    };
-
-    let chats = match all_chats {
-        Some(cached) => cached,
-        None => {
-            let token = match get_tenant_access_token(state, credentials, false).await {
-                Ok(token) => token,
-                Err(error) => {
-                    return json!({
-                        "configured": true,
-                        "chats": [],
-                        "error": error
-                    });
-                }
-            };
-            let mut collected: Vec<Value> = Vec::new();
-            let mut seen_ids = HashSet::new();
-            let mut page_token: Option<String> = None;
-            loop {
-                let mut params = vec![("page_size", "100".to_string())];
-                if let Some(ref next_token) = page_token {
-                    params.push(("page_token", next_token.clone()));
-                }
-                let response = match state
-                    .http_client
-                    .get(format!("{}/im/v1/chats", credentials.endpoints.open_base_url))
-                    .header("Authorization", format!("Bearer {token}"))
-                    .query(&params)
-                    .send()
-                    .await
-                {
-                    Ok(response) => response,
-                    Err(error) => {
-                        return json!({
-                            "configured": true,
-                            "chats": [],
-                            "error": format!("拉取飞书群聊列表失败：{error}")
-                        });
-                    }
-                };
-                let status = response.status();
-                let data: Value = response.json().await.unwrap_or_else(|_| json!({}));
-                if status != StatusCode::OK || data.get("code").and_then(Value::as_i64) != Some(0) {
-                    let code = data.get("code").and_then(Value::as_i64).unwrap_or(-1);
-                    let message = data.get("msg").and_then(Value::as_str).unwrap_or("未知错误");
-                    let hint = if code == 99991672 {
-                        "请在飞书开放平台开通 im:chat:readonly 权限并将机器人拉入目标群聊"
-                    } else {
-                        ""
-                    };
-                    return json!({
-                        "configured": true,
-                        "chats": [],
-                        "error": format!("拉取飞书群聊列表失败：{message}"),
-                        "hint": hint
-                    });
-                }
-                if let Some(items) = data.pointer("/data/items").and_then(Value::as_array) {
-                    for item in items {
-                        let chat_id = item
-                            .get("chat_id")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .trim();
-                        if chat_id.is_empty() || !seen_ids.insert(chat_id.to_string()) {
-                            continue;
-                        }
-                        let name = item
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|value| !value.is_empty())
-                            .unwrap_or(chat_id);
-                        let description = item
-                            .get("description")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .trim();
-                        let avatar = item
-                            .get("avatar")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .trim();
-                        collected.push(json!({
-                            "chat_id": chat_id,
-                            "name": name,
-                            "description": description,
-                            "avatar": avatar,
-                            "applink_url": build_chat_applink(chat_id, &credentials.domain)
-                        }));
-                    }
-                }
-                if data.pointer("/data/has_more").and_then(Value::as_bool) == Some(true) {
-                    let next = data
-                        .pointer("/data/page_token")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|value| !value.is_empty())
-                        .map(str::to_string);
-                    if next.is_none() {
-                        break;
-                    }
-                    page_token = next;
-                } else {
-                    break;
-                }
-            }
-            collected.sort_by(|left, right| {
-                let left_name = left
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_lowercase();
-                let right_name = right
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_lowercase();
-                left_name.cmp(&right_name)
-            });
-            state.chats_cache.insert(
-                cache_key,
-                (
-                    Utc::now() + Duration::seconds(CHATS_CACHE_TTL_SECONDS),
-                    collected.clone(),
-                ),
-            );
-            collected
-        }
-    };
-
-    let needle = keyword.trim().to_lowercase();
-    let filtered: Vec<Value> = if needle.is_empty() {
-        chats
-    } else {
-        chats
-            .into_iter()
-            .filter(|chat| {
-                chat.get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_lowercase()
-                    .contains(&needle)
-                    || chat
-                        .get("chat_id")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_lowercase()
-                        .contains(&needle)
-                    || chat
-                        .get("description")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_lowercase()
-                        .contains(&needle)
-            })
-            .collect()
-    };
-
-    json!({
-        "configured": true,
-        "chats": filtered
-    })
 }
 
 #[derive(Deserialize)]
@@ -3265,33 +1911,20 @@ async fn list_chats(
     headers: HeaderMap,
     Query(query): Query<ChatsQuery>,
 ) -> Response {
-    let project_id = match query
-        .project_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
+    let caller = match require_authenticated_caller(&headers) {
+        Ok(context) => context,
+        Err((status, message)) => return error_response(status, message),
+    };
+    let project_id = match resolve_optional_project_for_caller(
+        &state,
+        &caller,
+        query.project_id.as_deref(),
+        "REPORTER",
+    )
+    .await
     {
-        Some(raw) => match raw.parse::<i64>() {
-            Ok(parsed_id) => {
-                if let (Some(pool), Some(user_id)) = (&state.pool, caller_user_id_opt(&headers)) {
-                    let role = caller_role(&headers);
-                    if let Err(error) = verify_project_access(pool, user_id, &role, parsed_id).await
-                    {
-                        return (StatusCode::FORBIDDEN, Json(json!({ "detail": error })))
-                            .into_response();
-                    }
-                }
-                Some(parsed_id)
-            }
-            Err(_) => {
-                return (
-                    StatusCode::FORBIDDEN,
-                    Json(json!({ "detail": "请指定有效的项目 ID。" })),
-                )
-                    .into_response();
-            }
-        },
-        None => None,
+        Ok(identifier) => identifier,
+        Err((status, message)) => return error_response(status, message),
     };
     let credentials = resolve_effective_credentials(&state, project_id).await;
     let keyword = query.keyword.as_deref().unwrap_or("");
@@ -3305,27 +1938,26 @@ async fn project_defaults(
     headers: HeaderMap,
     Query(query): Query<OptionalProjectQuery>,
 ) -> Response {
+    let caller = match require_authenticated_caller(&headers) {
+        Ok(context) => context,
+        Err((status, message)) => return error_response(status, message),
+    };
     let raw_project_id = query.project_id.as_deref().unwrap_or("").trim();
     if raw_project_id.is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "detail": "缺少 project_id 参数。" })),
-        )
-            .into_response();
+        return error_response(StatusCode::BAD_REQUEST, "缺少 project_id 参数。".to_string());
     }
-    let Ok(project_id) = raw_project_id.parse::<i64>() else {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({ "detail": "请指定有效的项目 ID。" })),
-        )
-            .into_response();
+    let project_id = match resolve_optional_project_for_caller(
+        &state,
+        &caller,
+        Some(raw_project_id),
+        "REPORTER",
+    )
+    .await
+    {
+        Ok(Some(identifier)) => identifier,
+        Ok(None) => unreachable!(),
+        Err((status, message)) => return error_response(status, message),
     };
-    if let (Some(pool), Some(user_id)) = (&state.pool, caller_user_id_opt(&headers)) {
-        let role = caller_role(&headers);
-        if let Err(error) = verify_project_access(pool, user_id, &role, project_id).await {
-            return (StatusCode::FORBIDDEN, Json(json!({ "detail": error }))).into_response();
-        }
-    }
     let project_config = load_project_config(&state, project_id).await;
     let credentials = resolve_effective_credentials(&state, Some(project_id)).await;
     let mut chat_applinks = BTreeMap::new();
@@ -3350,17 +1982,36 @@ async fn project_defaults(
 
 async fn test_connection(
     State(state): State<Arc<LarkPluginState>>,
+    headers: HeaderMap,
     Json(payload): Json<Value>,
 ) -> Response {
+    let caller = match require_authenticated_caller(&headers) {
+        Ok(context) => context,
+        Err((status, message)) => return error_response(status, message),
+    };
     let project_id = parse_optional_i64(payload.get("project_id"));
+    if let Some(pid) = project_id {
+        if let Err((status, message)) =
+            verify_project_role(state.pool.as_ref(), &caller, pid, "MAINTAINER").await
+        {
+            return error_response(status, message);
+        }
+    } else if let Err((status, message)) =
+        require_platform_config_edit(state.pool.as_ref(), &caller).await
+    {
+        return error_response(status, message);
+    }
+
     let saved = resolve_effective_credentials(&state, project_id).await;
-    let domain = normalize_domain(
-        payload
-            .get("domain")
-            .and_then(Value::as_str)
-            .filter(|value| !value.trim().is_empty())
-            .or(Some(&saved.domain)),
-    );
+    let raw_domain = payload
+        .get("domain")
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .or(Some(saved.domain.as_str()));
+    let domain = match normalize_domain_checked(raw_domain) {
+        Ok(value) => value,
+        Err(detail) => return error_response(StatusCode::BAD_REQUEST, detail),
+    };
     let incoming_app_id = payload
         .get("app_id")
         .and_then(Value::as_str)
@@ -3378,7 +2029,8 @@ async fn test_connection(
     } else {
         saved.app_secret.clone()
     };
-    let endpoints = resolve_endpoints(&domain);
+    let endpoints =
+        resolve_endpoints_with_override(&domain, state.open_api_base_override.as_deref());
     let test_credentials = FeishuCredentials {
         domain: domain.clone(),
         app_id: incoming_app_id,
@@ -3387,140 +2039,19 @@ async fn test_connection(
         ..saved
     };
 
-    let token = match get_tenant_access_token(&state, &test_credentials, true).await {
-        Ok(token) => token,
-        Err(detail) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "ok": false, "detail": detail })),
-            )
-                .into_response();
-        }
-    };
-    let response = match state
-        .http_client
-        .get(format!("{}/bot/v3/info", test_credentials.endpoints.open_base_url))
-        .header("Authorization", format!("Bearer {token}"))
-        .send()
-        .await
-    {
-        Ok(response) => response,
-        Err(error) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "ok": false, "detail": format!("请求飞书机器人信息失败：{error}") })),
-            )
-                .into_response();
-        }
-    };
-    let status = response.status();
-    let data: Value = response.json().await.unwrap_or_else(|_| json!({}));
-    if status != StatusCode::OK || data.get("code").and_then(Value::as_i64) != Some(0) {
-        let message = data.get("msg").and_then(Value::as_str).unwrap_or("未知错误");
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({
-                "ok": false,
-                "detail": format!("获取飞书机器人信息失败（请确认应用已启用机器人能力）：{message}")
-            })),
-        )
-            .into_response();
-    }
-    let bot = data.get("bot").cloned().unwrap_or_else(|| json!({}));
-    Json(json!({
-        "ok": true,
-        "domain": domain,
-        "bot": {
-            "app_name": bot.get("app_name").and_then(Value::as_str).unwrap_or("").trim(),
-            "avatar_url": bot.get("avatar_url").and_then(Value::as_str).unwrap_or("").trim(),
-            "open_id": bot.get("open_id").and_then(Value::as_str).unwrap_or("").trim(),
-            "activate_status": bot.get("activate_status").cloned().unwrap_or(Value::Null)
-        }
-    }))
-    .into_response()
-}
-
-async fn send_interactive_card_api(
-    state: &LarkPluginState,
-    credentials: &FeishuCredentials,
-    receive_id_type: &str,
-    receive_id: &str,
-    card: &Value,
-) -> Result<String, String> {
-    let token = get_tenant_access_token(state, credentials, false).await?;
-    let content = serde_json::to_string(card).map_err(|error| format!("序列化飞书卡片失败：{error}"))?;
-    let response = state
-        .http_client
-        .post(format!("{}/im/v1/messages", credentials.endpoints.open_base_url))
-        .query(&[("receive_id_type", receive_id_type)])
-        .header("Authorization", format!("Bearer {token}"))
-        .json(&json!({
-            "receive_id": receive_id,
-            "msg_type": "interactive",
-            "content": content
+    match fetch_bot_info(&state, &test_credentials).await {
+        Ok(bot) => Json(json!({
+            "ok": true,
+            "domain": domain,
+            "bot": bot
         }))
-        .send()
-        .await
-        .map_err(|error| format!("发送飞书消息失败：{error}"))?;
-    let status = response.status();
-    let data: Value = response.json().await.unwrap_or_else(|_| json!({}));
-    if status != StatusCode::OK || data.get("code").and_then(Value::as_i64) != Some(0) {
-        let message = data.get("msg").and_then(Value::as_str).unwrap_or("未知错误");
-        return Err(format!("发送飞书消息失败（{receive_id_type}={receive_id}）：{message}"));
+        .into_response(),
+        Err(detail) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "detail": detail })),
+        )
+            .into_response(),
     }
-    Ok(data
-        .pointer("/data/message_id")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string())
-}
-
-async fn send_custom_webhook_card(
-    state: &LarkPluginState,
-    webhook_url: &str,
-    card: &Value,
-    webhook_secret: &str,
-) -> Result<(), String> {
-    let trimmed_url = webhook_url.trim();
-    if trimmed_url.is_empty() {
-        return Err("飞书群机器人 Webhook 地址不能为空。".to_string());
-    }
-    let mut payload = json!({ "msg_type": "interactive", "card": card });
-    let trimmed_secret = webhook_secret.trim();
-    if !trimmed_secret.is_empty() {
-        let timestamp = Utc::now().timestamp().to_string();
-        let string_to_sign = format!("{timestamp}\n{trimmed_secret}");
-        let mac = HmacSha256::new_from_slice(string_to_sign.as_bytes())
-            .map_err(|error| format!("生成 Webhook 签名失败：{error}"))?;
-        let signature = BASE64_STANDARD.encode(mac.finalize().into_bytes());
-        if let Some(object) = payload.as_object_mut() {
-            object.insert("timestamp".to_string(), json!(timestamp));
-            object.insert("sign".to_string(), json!(signature));
-        }
-    }
-    let response = state
-        .http_client
-        .post(trimmed_url)
-        .json(&payload)
-        .send()
-        .await
-        .map_err(|error| format!("发送飞书群机器人 Webhook 卡片失败：{error}"))?;
-    let status = response.status();
-    let data: Value = response.json().await.unwrap_or_else(|_| json!({}));
-    let code = data
-        .get("code")
-        .or_else(|| data.get("StatusCode"))
-        .and_then(Value::as_i64)
-        .unwrap_or(0);
-    if status != StatusCode::OK || code != 0 {
-        let message = data
-            .get("msg")
-            .or_else(|| data.get("StatusMessage"))
-            .and_then(Value::as_str)
-            .unwrap_or("未知错误");
-        return Err(format!("发送飞书群机器人 Webhook 卡片失败：{message}"));
-    }
-    Ok(())
 }
 
 async fn send_test_card(
@@ -3528,7 +2059,23 @@ async fn send_test_card(
     headers: HeaderMap,
     Json(payload): Json<Value>,
 ) -> Response {
+    let caller = match require_authenticated_caller(&headers) {
+        Ok(context) => context,
+        Err((status, message)) => return error_response(status, message),
+    };
     let project_id = parse_optional_i64(payload.get("project_id"));
+    if let Some(pid) = project_id {
+        if let Err((status, message)) =
+            verify_project_role(state.pool.as_ref(), &caller, pid, "MAINTAINER").await
+        {
+            return error_response(status, message);
+        }
+    } else if let Err((status, message)) =
+        require_platform_config_edit(state.pool.as_ref(), &caller).await
+    {
+        return error_response(status, message);
+    }
+
     let target_type = payload
         .get("target_type")
         .and_then(Value::as_str)
@@ -3537,40 +2084,23 @@ async fn send_test_card(
         .to_ascii_lowercase();
     let target_id = payload
         .get("target_id")
-        .or_else(|| payload.get("receive_id"))
         .and_then(Value::as_str)
         .unwrap_or("")
         .trim()
         .to_string();
-    let title = payload
-        .get("title")
-        .and_then(Value::as_str)
-        .unwrap_or("✅ TaskNexus 飞书集成测试卡片")
-        .to_string();
-    let username = caller_username(&headers);
-    let content = payload
-        .get("content")
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .unwrap_or_else(|| {
-            format!(
-                "该消息由 **{username}** 在 TaskNexus 飞书配置诊断面板发起，说明当前飞书应用凭证与消息推送链路工作正常。"
-            )
-        });
-    let card = json!({
-        "schema": "2.0",
-        "config": { "update_multi": true, "width_mode": "compact" },
-        "header": {
-            "title": { "tag": "plain_text", "content": title },
-            "template": "green",
-            "padding": "8px 12px 8px 12px"
-        },
-        "body": {
-            "padding": "8px 12px 8px 12px",
-            "vertical_spacing": "6px",
-            "elements": [{ "tag": "markdown", "content": content }]
-        }
-    });
+    let display_username = if caller.username.trim().is_empty() {
+        format!("user_{}", caller.user_id)
+    } else {
+        caller.username.clone()
+    };
+    let card = build_markdown_card(&MarkdownCardOptions::simple(
+        "✅ TaskNexus 飞书集成测试卡片".to_string(),
+        format!(
+            "该消息由 **{display_username}** 在 TaskNexus 飞书配置诊断面板发起，说明当前飞书应用凭证与消息推送链路工作正常。"
+        ),
+        "green".to_string(),
+        String::new(),
+    ));
 
     if target_type == "webhook" {
         let project_config = match project_id {
@@ -3594,8 +2124,10 @@ async fn send_test_card(
             &project_config.webhook_secret
         };
         return match send_custom_webhook_card(&state, webhook_url, &card, webhook_secret).await {
-            Ok(()) => Json(json!({ "ok": true, "message": "测试卡片已发送至自定义群机器人 Webhook" }))
-                .into_response(),
+            Ok(_) => Json(
+                json!({ "ok": true, "message": "测试卡片已发送至自定义群机器人 Webhook" }),
+            )
+            .into_response(),
             Err(detail) => (
                 StatusCode::BAD_REQUEST,
                 Json(json!({ "ok": false, "detail": detail })),
@@ -3607,40 +2139,43 @@ async fn send_test_card(
     let credentials = resolve_effective_credentials(&state, project_id).await;
     let (receive_id_type, receive_id) = if target_type == "chat_id" {
         if target_id.is_empty() {
-            return (
+            return error_response(
                 StatusCode::BAD_REQUEST,
-                Json(json!({ "detail": "请提供目标群聊 chat_id。" })),
-            )
-                .into_response();
+                "请提供目标群聊 chat_id。".to_string(),
+            );
         }
         ("chat_id", target_id)
     } else {
-        let mut open_id = target_id;
+        let open_id = if !target_id.is_empty() {
+            target_id
+        } else {
+            resolve_user_open_id(&state, caller.user_id, project_id).await
+        };
         if open_id.is_empty() {
-            if let (Some(pool), Some(user_id)) = (&state.pool, caller_user_id_opt(&headers)) {
-                if let Some(identity) =
-                    load_user_identity(pool, user_id, &credentials.identity_scope).await
-                {
-                    open_id = identity.external_id;
-                }
-            }
-        }
-        if open_id.is_empty() {
-            return (
+            return error_response(
                 StatusCode::BAD_REQUEST,
-                Json(json!({ "detail": "当前账号尚未绑定飞书且未能通过邮箱自动匹配，请先绑定飞书或指定目标 open_id。" })),
-            )
-                .into_response();
+                "当前账号尚未绑定飞书且未能通过邮箱自动匹配，请先绑定飞书或指定目标 open_id。"
+                    .to_string(),
+            );
         }
         ("open_id", open_id)
     };
 
-    match send_interactive_card_api(&state, &credentials, receive_id_type, &receive_id, &card).await
+    match send_interactive_card(
+        &state,
+        &credentials,
+        receive_id_type,
+        &receive_id,
+        &card,
+        None,
+        None,
+    )
+    .await
     {
-        Ok(message_id) => Json(json!({
+        Ok(sent) => Json(json!({
             "ok": true,
             "message": "测试卡片发送成功",
-            "message_id": message_id
+            "message_id": sent.get("message_id").and_then(Value::as_str).unwrap_or("").trim()
         }))
         .into_response(),
         Err(detail) => (
@@ -3653,231 +2188,1043 @@ async fn send_test_card(
 
 async fn send_file(
     State(state): State<Arc<LarkPluginState>>,
+    headers: HeaderMap,
     mut multipart: Multipart,
 ) -> Response {
+    let caller = match require_authenticated_caller(&headers) {
+        Ok(context) => context,
+        Err((status, message)) => return error_response(status, message),
+    };
     let mut receive_id_type = "chat_id".to_string();
     let mut receive_id = String::new();
-    let mut project_id: Option<i64> = None;
+    let mut project_id_raw: Option<String> = None;
     let mut file_name = String::new();
+    let mut file_type = String::new();
     let mut file_bytes = Vec::new();
     while let Ok(Some(field)) = multipart.next_field().await {
         let name = field.name().unwrap_or("").to_string();
         if name == "receive_id_type" {
-            receive_id_type = field.text().await.unwrap_or_else(|_| "chat_id".to_string());
+            receive_id_type = field
+                .text()
+                .await
+                .unwrap_or_else(|_| "chat_id".to_string())
+                .trim()
+                .to_string();
         } else if name == "receive_id" {
             receive_id = field.text().await.unwrap_or_default().trim().to_string();
         } else if name == "project_id" {
-            project_id = field.text().await.ok().and_then(|text| text.trim().parse().ok());
+            project_id_raw = field.text().await.ok();
+        } else if name == "file_type" {
+            file_type = field.text().await.unwrap_or_default().trim().to_string();
         } else if name == "file" {
             file_name = field.file_name().unwrap_or("attachment.bin").to_string();
-            file_bytes = field.bytes().await.map(|bytes| bytes.to_vec()).unwrap_or_default();
+            file_bytes = field
+                .bytes()
+                .await
+                .map(|bytes| bytes.to_vec())
+                .unwrap_or_default();
         }
     }
+    let project_id = match resolve_optional_project_for_caller(
+        &state,
+        &caller,
+        project_id_raw.as_deref(),
+        "REPORTER",
+    )
+    .await
+    {
+        Ok(identifier) => identifier,
+        Err((status, message)) => return error_response(status, message),
+    };
     if receive_id.is_empty() || file_bytes.is_empty() {
-        return (
+        return error_response(
             StatusCode::BAD_REQUEST,
-            Json(json!({ "detail": "请提供 file 与 receive_id。" })),
-        )
-            .into_response();
+            "请提供 file 与 receive_id。".to_string(),
+        );
+    }
+    if file_bytes.len() > MAX_FILE_UPLOAD_BYTES {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "飞书 IM 文件上传大小不能超过 30 MB。".to_string(),
+        );
     }
     let credentials = resolve_effective_credentials(&state, project_id).await;
-    let token = match get_tenant_access_token(&state, &credentials, false).await {
-        Ok(token) => token,
-        Err(detail) => {
-            return (StatusCode::BAD_REQUEST, Json(json!({ "detail": detail }))).into_response();
-        }
-    };
-    let part = match reqwest::multipart::Part::bytes(file_bytes).file_name(file_name.clone()) {
-        part => part,
-    };
-    let form = reqwest::multipart::Form::new()
-        .text("file_type", "stream")
-        .text("file_name", file_name)
-        .part("file", part);
-    let upload_response = match state
-        .http_client
-        .post(format!("{}/im/v1/files", credentials.endpoints.open_base_url))
-        .header("Authorization", format!("Bearer {token}"))
-        .multipart(form)
-        .send()
-        .await
+    let file_key = match upload_feishu_file(
+        &state,
+        &credentials,
+        file_bytes,
+        &file_name,
+        &file_type,
+        None,
+    )
+    .await
     {
-        Ok(response) => response,
-        Err(error) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "detail": format!("上传飞书文件失败：{error}") })),
-            )
-                .into_response();
-        }
+        Ok(key) => key,
+        Err(detail) => return error_response(StatusCode::BAD_REQUEST, detail),
     };
-    let upload_json: Value = upload_response.json().await.unwrap_or_else(|_| json!({}));
-    let file_key = upload_json
-        .pointer("/data/file_key")
+    let sent = match send_file_message(
+        &state,
+        &credentials,
+        &receive_id_type,
+        &receive_id,
+        &file_key,
+        None,
+    )
+    .await
+    {
+        Ok(data) => data,
+        Err(detail) => return error_response(StatusCode::BAD_REQUEST, detail),
+    };
+    let message_id = sent
+        .get("message_id")
         .and_then(Value::as_str)
         .unwrap_or("")
-        .to_string();
-    if file_key.is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "detail": "飞书未返回 file_key。" })),
-        )
-            .into_response();
-    }
-    let msg_response = match state
-        .http_client
-        .post(format!("{}/im/v1/messages", credentials.endpoints.open_base_url))
-        .query(&[("receive_id_type", receive_id_type.as_str())])
-        .header("Authorization", format!("Bearer {token}"))
-        .json(&json!({
-            "receive_id": receive_id,
-            "msg_type": "file",
-            "content": json!({ "file_key": file_key }).to_string()
-        }))
-        .send()
-        .await
-    {
-        Ok(response) => response,
-        Err(error) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "detail": format!("发送飞书文件消息失败：{error}") })),
-            )
-                .into_response();
-        }
-    };
-    let msg_json: Value = msg_response.json().await.unwrap_or_else(|_| json!({}));
-    let message_id = msg_json
-        .pointer("/data/message_id")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
+        .trim();
     Json(json!({ "file_key": file_key, "message_id": message_id })).into_response()
 }
 
-async fn get_approval_definition(Path(approval_code): Path<String>) -> Json<Value> {
-    Json(json!({ "approval_code": approval_code, "approval_name": approval_code, "form": [] }))
-}
-
-async fn create_approval_instance(
+async fn http_get_approval_definition(
     State(state): State<Arc<LarkPluginState>>,
-    Json(payload): Json<Value>,
-) -> (StatusCode, Json<Value>) {
-    let instance_code = format!("APPR-{}", Uuid::now_v7().simple());
-    let record = json!({
-        "instance_code": instance_code,
-        "approval_code": payload.get("approval_code").cloned().unwrap_or_else(|| json!("")),
-        "status": "PENDING",
-        "created_at": Utc::now()
-    });
-    state.approvals.insert(instance_code, record.clone());
-    (StatusCode::CREATED, Json(record))
-}
-
-async fn get_approval_instance(
-    State(state): State<Arc<LarkPluginState>>,
-    Path(instance_code): Path<String>,
+    headers: HeaderMap,
+    Path(approval_code): Path<String>,
+    Query(query): Query<OptionalProjectQuery>,
 ) -> Response {
-    match state.approvals.get(&instance_code) {
-        Some(record) => Json(record.clone()).into_response(),
-        None => (
-            StatusCode::NOT_FOUND,
-            Json(json!({ "detail": "飞书审批实例不存在" })),
-        )
-            .into_response(),
+    let caller = match require_authenticated_caller(&headers) {
+        Ok(context) => context,
+        Err((status, message)) => return error_response(status, message),
+    };
+    let project_id = match resolve_optional_project_for_caller(
+        &state,
+        &caller,
+        query.project_id.as_deref(),
+        "REPORTER",
+    )
+    .await
+    {
+        Ok(identifier) => identifier,
+        Err((status, message)) => return error_response(status, message),
+    };
+    match get_approval_definition(&state, &approval_code, project_id, None).await {
+        Ok(detail) => Json(detail).into_response(),
+        Err(detail) => error_response(StatusCode::BAD_REQUEST, detail),
     }
 }
 
-async fn handle_card_callback(Json(payload): Json<Value>) -> Json<Value> {
-    if let Some(challenge) = payload.get("challenge").and_then(Value::as_str) {
-        return Json(json!({ "challenge": challenge }));
+async fn http_create_approval_instance(
+    State(state): State<Arc<LarkPluginState>>,
+    headers: HeaderMap,
+    Json(payload): Json<Value>,
+) -> Response {
+    let caller = match require_authenticated_caller(&headers) {
+        Ok(context) => context,
+        Err((status, message)) => return error_response(status, message),
+    };
+    let project_id = parse_optional_i64(payload.get("project_id"));
+    if let Some(pid) = project_id {
+        if let Err((status, message)) =
+            verify_project_role(state.pool.as_ref(), &caller, pid, "REPORTER").await
+        {
+            return error_response(status, message);
+        }
     }
-    Json(json!({
-        "toast": { "type": "success", "content": "已记录操作" }
+    let approval_code = payload
+        .get("approval_code")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let mut open_id = payload
+        .get("open_id")
+        .or_else(|| payload.get("applicant_id"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if open_id.is_empty() {
+        open_id = resolve_user_open_id(&state, caller.user_id, project_id).await;
+    }
+    let request = CreateApprovalInstanceRequest {
+        approval_code,
+        open_id,
+        form: payload.get("form").cloned().unwrap_or_else(|| json!([])),
+        node_approver_open_id_list: payload.get("node_approver_open_id_list").cloned(),
+        uuid_key: payload
+            .get("uuid")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string(),
+        auto_subscribe: payload
+            .get("auto_subscribe")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+    };
+    match create_approval_instance(&state, &request, project_id, None).await {
+        Ok(created) => (StatusCode::CREATED, Json(created)).into_response(),
+        Err(detail) => error_response(StatusCode::BAD_REQUEST, detail),
+    }
+}
+
+async fn http_get_approval_instance(
+    State(state): State<Arc<LarkPluginState>>,
+    headers: HeaderMap,
+    Path(instance_code): Path<String>,
+    Query(query): Query<OptionalProjectQuery>,
+) -> Response {
+    let caller = match require_authenticated_caller(&headers) {
+        Ok(context) => context,
+        Err((status, message)) => return error_response(status, message),
+    };
+    let project_id = match resolve_optional_project_for_caller(
+        &state,
+        &caller,
+        query.project_id.as_deref(),
+        "REPORTER",
+    )
+    .await
+    {
+        Ok(identifier) => identifier,
+        Err((status, message)) => return error_response(status, message),
+    };
+    match get_approval_instance(&state, &instance_code, project_id, None).await {
+        Ok(detail) => Json(detail).into_response(),
+        Err(detail) => error_response(StatusCode::BAD_REQUEST, detail),
+    }
+}
+
+async fn http_cancel_approval_instance(
+    State(state): State<Arc<LarkPluginState>>,
+    headers: HeaderMap,
+    Path(instance_code): Path<String>,
+    Json(payload): Json<Value>,
+) -> Response {
+    let caller = match require_authenticated_caller(&headers) {
+        Ok(context) => context,
+        Err((status, message)) => return error_response(status, message),
+    };
+    let project_id = parse_optional_i64(payload.get("project_id"));
+    if let Some(pid) = project_id {
+        if let Err((status, message)) =
+            verify_project_role(state.pool.as_ref(), &caller, pid, "REPORTER").await
+        {
+            return error_response(status, message);
+        }
+    }
+    let approval_code = payload
+        .get("approval_code")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let mut open_id = payload
+        .get("open_id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if open_id.is_empty() {
+        open_id = resolve_user_open_id(&state, caller.user_id, project_id).await;
+    }
+    match cancel_approval_instance(&state, approval_code, &instance_code, &open_id, project_id, None)
+        .await
+    {
+        Ok(_) => Json(json!({ "ok": true, "instance_code": instance_code })).into_response(),
+        Err(detail) => error_response(StatusCode::BAD_REQUEST, detail),
+    }
+}
+
+async fn http_operate_approval_task(
+    state: Arc<LarkPluginState>,
+    headers: HeaderMap,
+    action: &str,
+    payload: Value,
+) -> Response {
+    let caller = match require_authenticated_caller(&headers) {
+        Ok(context) => context,
+        Err((status, message)) => return error_response(status, message),
+    };
+    let project_id = parse_optional_i64(payload.get("project_id"));
+    if let Some(pid) = project_id {
+        if let Err((status, message)) =
+            verify_project_role(state.pool.as_ref(), &caller, pid, "REPORTER").await
+        {
+            return error_response(status, message);
+        }
+    }
+    let approval_code = payload
+        .get("approval_code")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let instance_code = payload
+        .get("instance_code")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let task_id = payload
+        .get("task_id")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let comment = payload
+        .get("comment")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let mut open_id = payload
+        .get("open_id")
+        .or_else(|| payload.get("user_id"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if open_id.is_empty() {
+        open_id = resolve_user_open_id(&state, caller.user_id, project_id).await;
+    }
+    match operate_approval_task(
+        &state,
+        action,
+        approval_code,
+        instance_code,
+        &open_id,
+        task_id,
+        comment,
+        project_id,
+    )
+    .await
+    {
+        Ok(result) => Json(result).into_response(),
+        Err(detail) => error_response(StatusCode::BAD_REQUEST, detail),
+    }
+}
+
+async fn http_approve_approval_task(
+    State(state): State<Arc<LarkPluginState>>,
+    headers: HeaderMap,
+    Json(payload): Json<Value>,
+) -> Response {
+    http_operate_approval_task(state, headers, "approve", payload).await
+}
+
+async fn http_reject_approval_task(
+    State(state): State<Arc<LarkPluginState>>,
+    headers: HeaderMap,
+    Json(payload): Json<Value>,
+) -> Response {
+    http_operate_approval_task(state, headers, "reject", payload).await
+}
+
+async fn handle_card_callback_global(
+    State(state): State<Arc<LarkPluginState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let (payload, credentials) =
+        match parse_and_verify_http_callback(&state, &headers, &body, None).await {
+            Ok(parsed) => parsed,
+            Err((status, detail)) => return error_response(status, detail),
+        };
+    Json(dispatch_feishu_callback_or_event(&state, &payload, &credentials).await).into_response()
+}
+
+async fn handle_card_callback_project(
+    State(state): State<Arc<LarkPluginState>>,
+    headers: HeaderMap,
+    Path(project_id): Path<i64>,
+    body: Bytes,
+) -> Response {
+    let (payload, credentials) =
+        match parse_and_verify_http_callback(&state, &headers, &body, Some(project_id)).await {
+            Ok(parsed) => parsed,
+            Err((status, detail)) => return error_response(status, detail),
+        };
+    Json(dispatch_feishu_callback_or_event(&state, &payload, &credentials).await).into_response()
+}
+
+async fn internal_ws_apps(
+    State(state): State<Arc<LarkPluginState>>,
+    headers: HeaderMap,
+) -> Response {
+    if !verify_gateway_internal_auth(&state, &headers).await {
+        return error_response(
+            StatusCode::UNAUTHORIZED,
+            "飞书托管网关鉴权令牌无效。".to_string(),
+        );
+    }
+    Json(build_gateway_apps_payload(&state).await).into_response()
+}
+
+async fn internal_ws_event(
+    State(state): State<Arc<LarkPluginState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if !verify_gateway_internal_auth(&state, &headers).await {
+        return error_response(
+            StatusCode::UNAUTHORIZED,
+            "飞书托管网关鉴权令牌无效。".to_string(),
+        );
+    }
+    let envelope: Value = match serde_json::from_slice(&body) {
+        Ok(value) => value,
+        Err(_) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "网关事件请求体必须是合法 JSON。".to_string(),
+            );
+        }
+    };
+    if !envelope.is_object() {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "网关事件请求体必须是 JSON 对象。".to_string(),
+        );
+    }
+    let Some(mut payload) = envelope
+        .get("payload")
+        .filter(|value| value.is_object())
+        .cloned()
+    else {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "网关事件 payload 必须是 JSON 对象。".to_string(),
+        );
+    };
+
+    let event_type = envelope
+        .get("event_type")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let app_id = envelope
+        .get("app_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            headers
+                .get("x-feishu-app-id")
+                .and_then(|value| value.to_str().ok())
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        })
+        .unwrap_or("");
+
+    let mut credentials = None;
+    if !app_id.is_empty() {
+        for candidate in list_long_connection_app_targets(&state).await {
+            if candidate.app_id == app_id {
+                credentials = Some(candidate);
+                break;
+            }
+        }
+    }
+    let resolved_credentials = match credentials {
+        Some(value) => value,
+        None => resolve_effective_credentials(&state, None).await,
+    };
+
+    if let Some(encrypt_text) = payload.get("encrypt").and_then(Value::as_str) {
+        payload = match decrypt_feishu_payload(encrypt_text, &resolved_credentials.encrypt_key) {
+            Ok(plain) => plain,
+            Err((status, detail)) => return error_response(status, detail),
+        };
+    }
+
+    if !resolved_credentials.verification_token.trim().is_empty() {
+        let received_token = extract_verification_token(&payload);
+        if !received_token.is_empty()
+            && !constant_time_equal(
+                resolved_credentials.verification_token.trim().as_bytes(),
+                received_token.as_bytes(),
+            )
+        {
+            return error_response(
+                StatusCode::FORBIDDEN,
+                "飞书回调 Verification Token 校验失败。".to_string(),
+            );
+        }
+    }
+
+    if !event_type.is_empty() {
+        if let Some(payload_object) = payload.as_object_mut() {
+            let header_entry = payload_object
+                .entry("header".to_string())
+                .or_insert_with(|| json!({}));
+            if let Some(header_object) = header_entry.as_object_mut() {
+                if header_object
+                    .get("event_type")
+                    .and_then(Value::as_str)
+                    .is_none_or(|value| value.trim().is_empty())
+                {
+                    header_object.insert("event_type".to_string(), json!(event_type));
+                }
+            }
+        }
+    }
+
+    Json(dispatch_feishu_callback_or_event(&state, &payload, &resolved_credentials).await)
+        .into_response()
+}
+
+async fn execute_send_card(
+    state: &LarkPluginState,
+    arguments: &Value,
+    default_receive_id_type: Option<&str>,
+) -> Result<Value, (StatusCode, String)> {
+    let project_id = parse_optional_i64(arguments.get("project_id"));
+    let credentials = resolve_effective_credentials(state, project_id).await;
+    let receive_id_type = arguments
+        .get("receive_id_type")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .or(default_receive_id_type)
+        .unwrap_or("chat_id");
+    let receive_id = arguments
+        .get("receive_id")
+        .or_else(|| arguments.get("open_id"))
+        .or_else(|| arguments.get("chat_id"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let reply_to_message_id = arguments
+        .get("reply_to_message_id")
+        .or_else(|| arguments.get("parent_message_id"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if receive_id.is_empty() && reply_to_message_id.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "缺少 receive_id 或 reply_to_message_id 参数。".to_string(),
+        ));
+    }
+
+    let card = if let Some(raw_card) = arguments.get("card").filter(|value| value.is_object()) {
+        raw_card.clone()
+    } else {
+        let title = arguments
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("TaskNexus 通知")
+            .to_string();
+        let content = arguments
+            .get("content")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let template = arguments
+            .get("template")
+            .or_else(|| arguments.get("card_color"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("blue")
+            .to_string();
+        let raw_links = arguments
+            .get("links")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let prepared_links = if raw_links
+            .iter()
+            .any(|item| item.get("show_qrcode").and_then(Value::as_bool).unwrap_or(false))
+        {
+            prepare_links_with_feishu_qrcodes(state, &raw_links, &credentials, None).await
+        } else {
+            raw_links
+        };
+        build_markdown_card(&MarkdownCardOptions {
+            title,
+            content,
+            template,
+            image_key: arguments
+                .get("image_key")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string(),
+            alt_text: arguments
+                .get("alt_text")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string(),
+            custom_width: parse_optional_i64(arguments.get("custom_width")),
+            detail_url: arguments
+                .get("detail_url")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string(),
+            detail_button_text: arguments
+                .get("detail_button_text")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .unwrap_or("查看详情")
+                .to_string(),
+            subtitle: arguments
+                .get("subtitle")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string(),
+            status_tag: arguments
+                .get("status_tag")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string(),
+            status_tag_color: arguments
+                .get("status_tag_color")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string(),
+            icon_token: arguments
+                .get("icon_token")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string(),
+            summary: arguments
+                .get("summary")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string(),
+            tags: arguments.get("tags").and_then(Value::as_array).cloned(),
+            fields: arguments.get("fields").and_then(Value::as_array).cloned(),
+            extra_content: arguments
+                .get("extra_content")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string(),
+            links: prepared_links,
+            buttons: arguments
+                .get("buttons")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default(),
+            error_summary: arguments
+                .get("error_summary")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string(),
+            footer_left: arguments
+                .get("footer_left")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string(),
+            footer_right: arguments
+                .get("footer_right")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string(),
+            include_detail_button: arguments
+                .get("include_detail_button")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+            width_mode: arguments
+                .get("width_mode")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .unwrap_or("compact")
+                .to_string(),
+        })
+    };
+
+    let uuid_key = arguments.get("uuid_key").and_then(Value::as_str);
+    let sent = if !reply_to_message_id.is_empty() {
+        let reply_in_thread = arguments
+            .get("reply_in_thread")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        reply_interactive_card(
+            state,
+            &credentials,
+            reply_to_message_id,
+            &card,
+            reply_in_thread,
+            uuid_key,
+            None,
+        )
+        .await
+    } else {
+        send_interactive_card(
+            state,
+            &credentials,
+            receive_id_type,
+            receive_id,
+            &card,
+            uuid_key,
+            None,
+        )
+        .await
+    }
+    .map_err(|error| (StatusCode::BAD_REQUEST, error))?;
+
+    let message_id = sent
+        .get("message_id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let urgent_type = arguments
+        .get("urgent_type")
+        .and_then(Value::as_str)
+        .unwrap_or(URGENT_MODE_NONE)
+        .trim()
+        .to_ascii_lowercase();
+    let mut urgent_sent = false;
+    if urgent_type != URGENT_MODE_NONE && !message_id.is_empty() {
+        let mut target_urgent: Vec<String> = arguments
+            .get("urgent_open_ids")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if target_urgent.is_empty() && receive_id_type == "open_id" && !receive_id.is_empty() {
+            target_urgent.push(receive_id.to_string());
+        }
+        if !target_urgent.is_empty() {
+            send_urgent_notification(
+                state,
+                &credentials,
+                &message_id,
+                &target_urgent,
+                &urgent_type,
+                None,
+            )
+            .await
+            .map_err(|error| (StatusCode::BAD_REQUEST, error))?;
+            urgent_sent = true;
+        }
+    }
+
+    Ok(json!({
+        "sent": true,
+        "message_id": message_id,
+        "urgent_sent": urgent_sent
     }))
 }
 
-async fn handle_event_callback(Json(payload): Json<Value>) -> Json<Value> {
-    if let Some(challenge) = payload.get("challenge").and_then(Value::as_str) {
-        return Json(json!({ "challenge": challenge }));
+async fn execute_send_file(
+    state: &LarkPluginState,
+    arguments: &Value,
+) -> Result<Value, (StatusCode, String)> {
+    let project_id = parse_optional_i64(arguments.get("project_id"));
+    let credentials = resolve_effective_credentials(state, project_id).await;
+    let receive_id_type = arguments
+        .get("receive_id_type")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("chat_id");
+    let receive_id = arguments
+        .get("receive_id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if receive_id.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "缺少目标接收方 receive_id。".to_string(),
+        ));
     }
-    Json(json!({ "ok": true }))
+
+    let file_key = if let Some(existing_key) = arguments
+        .get("file_key")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        existing_key.to_string()
+    } else {
+        let mut filename = arguments
+            .get("filename")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let file_type = arguments
+            .get("file_type")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let file_bytes = if let Some(encoded) = arguments
+            .get("content_base64")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            BASE64_STANDARD.decode(encoded).map_err(|_| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    "content_base64 不是合法的 Base64 数据。".to_string(),
+                )
+            })?
+        } else if let Some(file_path) = arguments
+            .get("file_path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            if filename.is_empty() {
+                filename = StdPath::new(file_path)
+                    .file_name()
+                    .and_then(|value| value.to_str())
+                    .unwrap_or("attachment.bin")
+                    .to_string();
+            }
+            let metadata = tokio::fs::metadata(file_path).await.map_err(|error| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    format!("读取本地文件元信息失败：{error}"),
+                )
+            })?;
+            if metadata.len() as usize > MAX_FILE_UPLOAD_BYTES {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "飞书 IM 文件上传大小不能超过 30 MB。".to_string(),
+                ));
+            }
+            tokio::fs::read(file_path).await.map_err(|error| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    format!("读取本地文件失败：{error}"),
+                )
+            })?
+        } else {
+            arguments
+                .get("content_text")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .as_bytes()
+                .to_vec()
+        };
+        if filename.is_empty() {
+            filename = "report.txt".to_string();
+        }
+        upload_feishu_file(state, &credentials, file_bytes, &filename, file_type, None)
+            .await
+            .map_err(|error| (StatusCode::BAD_REQUEST, error))?
+    };
+
+    let sent = send_file_message(state, &credentials, receive_id_type, receive_id, &file_key, None)
+        .await
+        .map_err(|error| (StatusCode::BAD_REQUEST, error))?;
+    Ok(json!({
+        "sent": true,
+        "file_key": file_key,
+        "message_id": sent.get("message_id").and_then(Value::as_str).unwrap_or("").trim()
+    }))
 }
 
-async fn internal_ws_apps(State(state): State<Arc<LarkPluginState>>) -> Json<Value> {
-    let global = load_global_credentials(&state).await;
-    let mut apps = Vec::new();
-    let mut seen_app_ids = HashSet::new();
-    if global.callback_mode == CALLBACK_MODE_LONG_CONNECTION
-        && !global.app_id.is_empty()
-        && !global.app_secret.is_empty()
-    {
-        seen_app_ids.insert(global.app_id.clone());
-        apps.push(json!({
-            "app_id": global.app_id,
-            "app_secret": global.app_secret,
-            "domain": global.domain,
-            "ws_domain": global.endpoints.ws_domain,
-            "source": "global",
-            "project_id": Value::Null
-        }));
+async fn execute_create_approval(
+    state: &LarkPluginState,
+    arguments: &Value,
+    caller_user_id: Option<i64>,
+) -> Result<Value, (StatusCode, String)> {
+    let project_id = parse_optional_i64(arguments.get("project_id"));
+    let approval_code = arguments
+        .get("approval_code")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let mut open_id = arguments
+        .get("open_id")
+        .or_else(|| arguments.get("applicant_id"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if open_id.is_empty() {
+        if let Some(uid) = caller_user_id {
+            open_id = resolve_user_open_id(state, uid, project_id).await;
+        }
     }
+    let request = CreateApprovalInstanceRequest {
+        approval_code,
+        open_id,
+        form: arguments.get("form").cloned().unwrap_or_else(|| json!([])),
+        node_approver_open_id_list: arguments.get("node_approver_open_id_list").cloned(),
+        uuid_key: arguments
+            .get("uuid")
+            .or_else(|| arguments.get("uuid_key"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string(),
+        auto_subscribe: arguments
+            .get("auto_subscribe")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+    };
+    create_approval_instance(state, &request, project_id, None)
+        .await
+        .map_err(|error| (StatusCode::BAD_REQUEST, error))
+}
+
+async fn list_merged_users_for_mcp(
+    state: &LarkPluginState,
+    project_id: Option<i64>,
+    keyword: &str,
+) -> Value {
+    let credentials = resolve_effective_credentials(state, project_id).await;
+    let mut users_by_open_id: HashMap<String, Value> = HashMap::new();
+
     if let Some(pool) = &state.pool {
-        let project_ids: Vec<i64> = sqlx::query_scalar(
-            "SELECT project_id::bigint FROM public.projects_projectpluginconfig
-             WHERE plugin_id = $1 ORDER BY project_id ASC",
+        let rows = sqlx::query(
+            "SELECT e.external_id AS open_id, COALESCE(e.display_name, '') AS display_name,
+                    COALESCE(u.first_name, '') AS first_name, u.username
+             FROM public.users_externaluseridentity e
+             JOIN public.users_user u ON u.id = e.user_id
+             WHERE e.provider = $1 AND e.scope = $2 AND e.external_id <> ''",
         )
         .bind(PLUGIN_ID)
+        .bind(&credentials.identity_scope)
         .fetch_all(pool)
         .await
         .unwrap_or_default();
-        for pid in project_ids {
-            let project_config = load_project_config(&state, pid).await;
-            if !project_config.override_credentials
-                || project_config.callback_mode != CALLBACK_MODE_LONG_CONNECTION
-                || project_config.app_id.is_empty()
-                || project_config.app_secret.is_empty()
-                || !seen_app_ids.insert(project_config.app_id.clone())
-            {
-                continue;
+        for row in rows {
+            let open_id: String = row.try_get("open_id").unwrap_or_default();
+            let display_name: String = row.try_get("display_name").unwrap_or_default();
+            let first_name: String = row.try_get("first_name").unwrap_or_default();
+            let username: String = row.try_get("username").unwrap_or_default();
+            let name = if !display_name.trim().is_empty() {
+                display_name.trim().to_string()
+            } else if !first_name.trim().is_empty() {
+                first_name.trim().to_string()
+            } else {
+                username.clone()
+            };
+            if !open_id.trim().is_empty() {
+                users_by_open_id.insert(
+                    open_id.clone(),
+                    json!({
+                        "open_id": open_id,
+                        "name": name,
+                        "username": username,
+                        "source": "bound"
+                    }),
+                );
             }
-            let endpoints = resolve_endpoints(&project_config.domain);
-            apps.push(json!({
-                "app_id": project_config.app_id,
-                "app_secret": project_config.app_secret,
-                "domain": project_config.domain,
-                "ws_domain": endpoints.ws_domain,
-                "source": "project",
-                "project_id": pid
-            }));
-        }
-    }
-    let idle_reason = if apps.is_empty() {
-        if global.callback_mode != CALLBACK_MODE_LONG_CONNECTION {
-            "当前使用 HTTP 回调模式"
-        } else {
-            "未配置飞书 App ID 或 App Secret"
         }
     } else {
-        ""
-    };
-    Json(json!({
-        "config_version": 1,
-        "primary_app_id": global.app_id,
-        "idle_reason": idle_reason,
-        "apps": apps
-    }))
-}
-
-async fn internal_ws_event(Json(payload): Json<Value>) -> Json<Value> {
-    let event_type = payload
-        .get("event_type")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    if event_type == "card.action.trigger" {
-        return Json(json!({ "toast": { "type": "success", "content": "卡片动作已处理" } }));
+        for entry in state.bindings.iter() {
+            let record = entry.value();
+            let open_id = record
+                .get("open_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if open_id.is_empty() {
+                continue;
+            }
+            let username = record
+                .get("username")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let name = record
+                .get("feishu_name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .unwrap_or(if username.is_empty() { open_id } else { username });
+            users_by_open_id.insert(
+                open_id.to_string(),
+                json!({
+                    "open_id": open_id,
+                    "name": name,
+                    "username": username,
+                    "source": "bound"
+                }),
+            );
+        }
     }
-    Json(json!({ "ok": true, "event_type": event_type }))
+
+    let visible = fetch_visible_users_payload(state, &credentials, false).await;
+    if let Some(items) = visible.get("users").and_then(Value::as_array) {
+        for item in items {
+            let open_id = item
+                .get("open_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if open_id.is_empty() || users_by_open_id.contains_key(open_id) {
+                continue;
+            }
+            let name = item
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or(open_id)
+                .trim();
+            users_by_open_id.insert(
+                open_id.to_string(),
+                json!({
+                    "open_id": open_id,
+                    "name": name,
+                    "username": "",
+                    "source": "directory"
+                }),
+            );
+        }
+    }
+
+    let needle = keyword.trim().to_lowercase();
+    let mut items: Vec<Value> = users_by_open_id
+        .into_values()
+        .filter(|item| {
+            if needle.is_empty() {
+                return true;
+            }
+            item.get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_lowercase()
+                .contains(&needle)
+                || item
+                    .get("open_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_lowercase()
+                    .contains(&needle)
+                || item
+                    .get("username")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_lowercase()
+                    .contains(&needle)
+        })
+        .collect();
+    items.sort_by(|left, right| {
+        let left_name = left
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_lowercase();
+        let right_name = right
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_lowercase();
+        left_name.cmp(&right_name)
+    });
+    json!({ "users": items })
 }
 
 async fn internal_execute_component(
@@ -3887,17 +3234,18 @@ async fn internal_execute_component(
     Json(body): Json<Value>,
 ) -> Response {
     let inputs = body.get("inputs").cloned().unwrap_or_else(|| json!({}));
-    match component_code.as_str() {
-        "feishu_send_card" => send_test_card(State(state), headers, Json(inputs)).await,
-        "feishu_send_file" => Json(json!({ "ok": true, "message_id": Uuid::now_v7().to_string() })).into_response(),
-        "feishu_create_approval" => create_approval_instance(State(state), Json(inputs))
-            .await
-            .into_response(),
-        other => (
-            StatusCode::NOT_FOUND,
-            Json(json!({ "error": format!("未知飞书组件：{other}") })),
-        )
-            .into_response(),
+    let caller_user_id = caller_user_id_optional(&headers);
+    let result = match component_code.as_str() {
+        "feishu_send_card" => execute_send_card(&state, &inputs, None).await,
+        "feishu_send_file" => execute_send_file(&state, &inputs).await,
+        "feishu_create_approval" => execute_create_approval(&state, &inputs, caller_user_id).await,
+        other => {
+            return error_response(StatusCode::NOT_FOUND, format!("未知飞书组件：{other}"));
+        }
+    };
+    match result {
+        Ok(outputs) => Json(json!({ "outputs": outputs })).into_response(),
+        Err((status, detail)) => error_response(status, detail),
     }
 }
 
@@ -3909,8 +3257,19 @@ async fn internal_call_mcp(
 ) -> Response {
     let arguments = body.get("arguments").cloned().unwrap_or_else(|| json!({}));
     let project_id = parse_optional_i64(arguments.get("project_id"));
+    let caller_user_id = caller_user_id_optional(&headers);
+    if let (Some(pid), Ok(caller)) = (project_id, require_authenticated_caller(&headers)) {
+        if let Err((status, message)) =
+            verify_project_role(state.pool.as_ref(), &caller, pid, "REPORTER").await
+        {
+            return error_response(status, message);
+        }
+    }
+
     match tool_name.as_str() {
-        "feishu_get_status" => Json(fetch_worker_status_payload(&state, project_id).await).into_response(),
+        "feishu_get_status" => {
+            Json(fetch_worker_status_payload(&state, project_id).await).into_response()
+        }
         "feishu_list_chats" => {
             let credentials = resolve_effective_credentials(&state, project_id).await;
             let keyword = arguments.get("keyword").and_then(Value::as_str).unwrap_or("");
@@ -3918,27 +3277,37 @@ async fn internal_call_mcp(
                 .into_response()
         }
         "feishu_list_users" => {
-            let credentials = resolve_effective_credentials(&state, project_id).await;
-            Json(fetch_visible_users_payload(&state, &credentials, false).await).into_response()
+            let keyword = arguments.get("keyword").and_then(Value::as_str).unwrap_or("");
+            Json(list_merged_users_for_mcp(&state, project_id, keyword).await).into_response()
         }
-        "feishu_send_card" => send_test_card(State(state), headers, Json(arguments)).await,
-        "feishu_send_file" => Json(json!({ "ok": true, "message_id": Uuid::now_v7().to_string() })).into_response(),
-        "feishu_create_approval" => create_approval_instance(State(state), Json(arguments))
-            .await
-            .into_response(),
+        "feishu_send_card" => match execute_send_card(&state, &arguments, None).await {
+            Ok(result) => Json(result).into_response(),
+            Err((status, detail)) => error_response(status, detail),
+        },
+        "feishu_send_file" => match execute_send_file(&state, &arguments).await {
+            Ok(result) => Json(result).into_response(),
+            Err((status, detail)) => error_response(status, detail),
+        },
+        "feishu_create_approval" => {
+            match execute_create_approval(&state, &arguments, caller_user_id).await {
+                Ok(result) => Json(result).into_response(),
+                Err((status, detail)) => error_response(status, detail),
+            }
+        }
         "feishu_get_approval" => {
-            let code = arguments
+            let instance_code = arguments
                 .get("instance_code")
                 .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string();
-            get_approval_instance(State(state), Path(code)).await
+                .unwrap_or("");
+            match get_approval_instance(&state, instance_code, project_id, None).await {
+                Ok(result) => Json(result).into_response(),
+                Err(detail) => error_response(StatusCode::BAD_REQUEST, detail),
+            }
         }
-        other => (
+        other => error_response(
             StatusCode::NOT_FOUND,
-            Json(json!({ "error": format!("未知飞书 MCP 工具：{other}") })),
-        )
-            .into_response(),
+            format!("未知飞书 MCP 工具：{other}"),
+        ),
     }
 }
 
@@ -3953,61 +3322,702 @@ async fn internal_call_service(
         .and_then(Value::as_str)
         .unwrap_or_default();
     let payload = body.get("payload").cloned().unwrap_or_else(|| json!({}));
-    let project_id = parse_optional_i64(payload.get("project_id"));
+    let project_id = parse_optional_i64(payload.get("project_id").or_else(|| payload.get("project")));
+    let user_id =
+        parse_optional_i64(payload.get("user_id")).or_else(|| caller_user_id_optional(&headers));
+
     match (service_name.as_str(), method) {
-        ("feishu.messaging", "send_card" | "send_user_card" | "send_chat_card") => {
-            send_test_card(State(state), headers, Json(payload)).await
+        ("feishu.docs", "list_wiki_spaces") => {
+            match list_wiki_spaces(&state, project_id, user_id).await {
+                Ok(result) => Json(result).into_response(),
+                Err(detail) => error_response(StatusCode::BAD_REQUEST, detail),
+            }
+        }
+        ("feishu.docs", "list_wiki_children") => {
+            let space_id = payload
+                .get("space_id")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let parent_node_token = payload
+                .get("parent_node_token")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            match list_wiki_children(&state, project_id, user_id, space_id, parent_node_token).await
+            {
+                Ok(result) => Json(result).into_response(),
+                Err(detail) => error_response(StatusCode::BAD_REQUEST, detail),
+            }
+        }
+        ("feishu.docs", "fetch_document_content") => {
+            let reference = payload
+                .get("document_url_or_token")
+                .or_else(|| payload.get("url_or_token"))
+                .or_else(|| payload.get("document_id"))
+                .or_else(|| payload.get("token"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            match fetch_document_content(&state, project_id, user_id, reference).await {
+                Ok(result) => Json(result).into_response(),
+                Err(detail) => error_response(StatusCode::BAD_REQUEST, detail),
+            }
+        }
+        ("feishu.docs", "get_document_raw_content") => {
+            let reference = payload
+                .get("document_id")
+                .or_else(|| payload.get("document_url_or_token"))
+                .or_else(|| payload.get("token"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            match get_document_raw_content(&state, project_id, user_id, reference).await {
+                Ok(result) => Json(result).into_response(),
+                Err(detail) => error_response(StatusCode::BAD_REQUEST, detail),
+            }
+        }
+        ("feishu.docs", "get_document_blocks") => {
+            let reference = payload
+                .get("document_id")
+                .or_else(|| payload.get("document_url_or_token"))
+                .or_else(|| payload.get("token"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            match get_document_blocks(&state, project_id, user_id, reference).await {
+                Ok(result) => Json(result).into_response(),
+                Err(detail) => error_response(StatusCode::BAD_REQUEST, detail),
+            }
+        }
+
+        ("feishu.messaging", "build_markdown_card") => {
+            let options = MarkdownCardOptions {
+                title: payload
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("TaskNexus 通知")
+                    .to_string(),
+                content: payload
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                template: payload
+                    .get("template")
+                    .or_else(|| payload.get("card_color"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("blue")
+                    .to_string(),
+                image_key: payload
+                    .get("image_key")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                alt_text: payload
+                    .get("alt_text")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                custom_width: parse_optional_i64(payload.get("custom_width")),
+                detail_url: payload
+                    .get("detail_url")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                detail_button_text: payload
+                    .get("detail_button_text")
+                    .and_then(Value::as_str)
+                    .unwrap_or("查看详情")
+                    .to_string(),
+                subtitle: payload
+                    .get("subtitle")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                status_tag: payload
+                    .get("status_tag")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                status_tag_color: payload
+                    .get("status_tag_color")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                icon_token: payload
+                    .get("icon_token")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                summary: payload
+                    .get("summary")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                tags: payload.get("tags").and_then(Value::as_array).cloned(),
+                fields: payload.get("fields").and_then(Value::as_array).cloned(),
+                extra_content: payload
+                    .get("extra_content")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                links: payload
+                    .get("links")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default(),
+                buttons: payload
+                    .get("buttons")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default(),
+                error_summary: payload
+                    .get("error_summary")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                footer_left: payload
+                    .get("footer_left")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                footer_right: payload
+                    .get("footer_right")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                include_detail_button: payload
+                    .get("include_detail_button")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true),
+                width_mode: payload
+                    .get("width_mode")
+                    .and_then(Value::as_str)
+                    .unwrap_or("compact")
+                    .to_string(),
+            };
+            Json(build_markdown_card(&options)).into_response()
+        }
+        ("feishu.messaging", "send_card" | "send_interactive_card") => {
+            match execute_send_card(&state, &payload, None).await {
+                Ok(result) => Json(result).into_response(),
+                Err((status, detail)) => error_response(status, detail),
+            }
+        }
+        ("feishu.messaging", "send_user_card") => {
+            match execute_send_card(&state, &payload, Some("open_id")).await {
+                Ok(result) => Json(result).into_response(),
+                Err((status, detail)) => error_response(status, detail),
+            }
+        }
+        ("feishu.messaging", "send_chat_card") => {
+            match execute_send_card(&state, &payload, Some("chat_id")).await {
+                Ok(result) => Json(result).into_response(),
+                Err((status, detail)) => error_response(status, detail),
+            }
+        }
+        ("feishu.messaging", "reply_card" | "reply_interactive_card") => {
+            match execute_send_card(&state, &payload, None).await {
+                Ok(result) => Json(result).into_response(),
+                Err((status, detail)) => error_response(status, detail),
+            }
+        }
+        ("feishu.messaging", "send_text") => {
+            let credentials = resolve_effective_credentials(&state, project_id).await;
+            let receive_id_type = payload
+                .get("receive_id_type")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .unwrap_or("chat_id");
+            let receive_id = payload
+                .get("receive_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let text = payload
+                .get("text")
+                .or_else(|| payload.get("content"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if receive_id.is_empty() {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    "缺少目标接收方 receive_id。".to_string(),
+                );
+            }
+            match send_text_message(&state, &credentials, receive_id_type, receive_id, text).await {
+                Ok(sent) => Json(json!({
+                    "ok": true,
+                    "message_id": sent.get("message_id").and_then(Value::as_str).unwrap_or("").trim()
+                }))
+                .into_response(),
+                Err(detail) => error_response(StatusCode::BAD_REQUEST, detail),
+            }
+        }
+        ("feishu.messaging", "upload_file") => {
+            let credentials = resolve_effective_credentials(&state, project_id).await;
+            let filename = payload
+                .get("filename")
+                .and_then(Value::as_str)
+                .unwrap_or("attachment.bin");
+            let file_type = payload
+                .get("file_type")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let file_bytes = if let Some(encoded) = payload
+                .get("content_base64")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                match BASE64_STANDARD.decode(encoded) {
+                    Ok(bytes) => bytes,
+                    Err(_) => {
+                        return error_response(
+                            StatusCode::BAD_REQUEST,
+                            "content_base64 不是合法的 Base64 数据。".to_string(),
+                        );
+                    }
+                }
+            } else {
+                payload
+                    .get("content_text")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .as_bytes()
+                    .to_vec()
+            };
+            match upload_feishu_file(&state, &credentials, file_bytes, filename, file_type, None)
+                .await
+            {
+                Ok(file_key) => Json(json!({ "file_key": file_key })).into_response(),
+                Err(detail) => error_response(StatusCode::BAD_REQUEST, detail),
+            }
+        }
+        ("feishu.messaging", "send_file" | "send_file_message") => {
+            match execute_send_file(&state, &payload).await {
+                Ok(result) => Json(result).into_response(),
+                Err((status, detail)) => error_response(status, detail),
+            }
+        }
+        ("feishu.messaging", "upload_image") => {
+            let credentials = resolve_effective_credentials(&state, project_id).await;
+            let filename = payload
+                .get("filename")
+                .and_then(Value::as_str)
+                .unwrap_or("image.png");
+            let image_type = payload
+                .get("image_type")
+                .and_then(Value::as_str)
+                .unwrap_or("message");
+            let encoded = payload
+                .get("image_base64")
+                .or_else(|| payload.get("content_base64"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let image_bytes = match BASE64_STANDARD.decode(encoded) {
+                Ok(bytes) => bytes,
+                Err(_) => {
+                    return error_response(
+                        StatusCode::BAD_REQUEST,
+                        "image_base64 不是合法的 Base64 数据。".to_string(),
+                    );
+                }
+            };
+            match upload_feishu_image(&state, &credentials, image_bytes, filename, image_type, None)
+                .await
+            {
+                Ok(image_key) => Json(json!({ "image_key": image_key })).into_response(),
+                Err(detail) => error_response(StatusCode::BAD_REQUEST, detail),
+            }
+        }
+        ("feishu.messaging", "send_image_message") => {
+            let credentials = resolve_effective_credentials(&state, project_id).await;
+            let receive_id_type = payload
+                .get("receive_id_type")
+                .and_then(Value::as_str)
+                .unwrap_or("chat_id");
+            let receive_id = payload
+                .get("receive_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let image_key = payload
+                .get("image_key")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if receive_id.is_empty() || image_key.is_empty() {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    "缺少 receive_id 或 image_key 参数。".to_string(),
+                );
+            }
+            match send_image_message(
+                &state,
+                &credentials,
+                receive_id_type,
+                receive_id,
+                image_key,
+                None,
+            )
+            .await
+            {
+                Ok(sent) => Json(sent).into_response(),
+                Err(detail) => error_response(StatusCode::BAD_REQUEST, detail),
+            }
+        }
+        ("feishu.messaging", "send_webhook_card" | "send_custom_webhook_card") => {
+            let webhook_url = payload
+                .get("webhook_url")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let webhook_secret = payload
+                .get("webhook_secret")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let card = payload.get("card").cloned().unwrap_or_else(|| {
+                build_markdown_card(&MarkdownCardOptions::simple(
+                    payload
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .unwrap_or("TaskNexus 通知")
+                        .to_string(),
+                    payload
+                        .get("content")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    payload
+                        .get("template")
+                        .or_else(|| payload.get("card_color"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("blue")
+                        .to_string(),
+                    payload
+                        .get("detail_url")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                ))
+            });
+            match send_custom_webhook_card(&state, webhook_url, &card, webhook_secret).await {
+                Ok(data) => Json(data).into_response(),
+                Err(detail) => error_response(StatusCode::BAD_REQUEST, detail),
+            }
+        }
+        ("feishu.messaging", "send_urgent" | "send_urgent_notification") => {
+            let credentials = resolve_effective_credentials(&state, project_id).await;
+            let message_id = payload
+                .get("message_id")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let urgent_type = payload
+                .get("urgent_type")
+                .and_then(Value::as_str)
+                .unwrap_or("app");
+            let open_ids: Vec<String> = payload
+                .get("open_ids")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            match send_urgent_notification(
+                &state,
+                &credentials,
+                message_id,
+                &open_ids,
+                urgent_type,
+                None,
+            )
+            .await
+            {
+                Ok(data) => Json(data).into_response(),
+                Err(detail) => error_response(StatusCode::BAD_REQUEST, detail),
+            }
         }
         ("feishu.messaging", "list_chats") => {
             let credentials = resolve_effective_credentials(&state, project_id).await;
             let keyword = payload.get("keyword").and_then(Value::as_str).unwrap_or("");
-            Json(fetch_visible_chats_payload(&state, &credentials, keyword, false).await)
+            let force_refresh = payload
+                .get("force_refresh")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            Json(fetch_visible_chats_payload(&state, &credentials, keyword, force_refresh).await)
                 .into_response()
         }
-        ("feishu.messaging", "list_visible_users") => {
+        ("feishu.messaging", "list_visible_users" | "list_users") => {
             let credentials = resolve_effective_credentials(&state, project_id).await;
-            Json(fetch_visible_users_payload(&state, &credentials, false).await).into_response()
-        }
-        ("feishu.messaging", "send_text") => Json(json!({
-            "ok": true,
-            "message_id": Uuid::now_v7().to_string(),
-            "text": payload.get("text").or_else(|| payload.get("content")).and_then(Value::as_str).unwrap_or("")
-        }))
-        .into_response(),
-        ("feishu.messaging", "send_file") => {
-            Json(json!({ "ok": true, "message_id": Uuid::now_v7().to_string() })).into_response()
-        }
-        ("feishu.approval", "create_approval" | "create_instance") => {
-            create_approval_instance(State(state), Json(payload))
-                .await
+            let force_refresh = payload
+                .get("force_refresh")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            Json(fetch_visible_users_payload(&state, &credentials, force_refresh).await)
                 .into_response()
         }
-        ("feishu.approval", "get_approval" | "get_instance") => {
-            let code = payload
-                .get("instance_code")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string();
-            get_approval_instance(State(state), Path(code)).await
+        ("feishu.messaging", "resolve_open_ids_by_emails") => {
+            let credentials = resolve_effective_credentials(&state, project_id).await;
+            let emails: Vec<String> = payload
+                .get("emails")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let matched = resolve_open_ids_by_emails(&state, &credentials, &emails).await;
+            Json(json!(matched)).into_response()
+        }
+
+        ("feishu.oauth", "get_user_credentials") => {
+            let Some(uid) = user_id else {
+                return error_response(StatusCode::BAD_REQUEST, "缺少 user_id 参数。".to_string());
+            };
+            match get_feishu_user_credentials(&state, uid, project_id).await {
+                Ok(credentials) => Json(json!({
+                    "open_id": credentials.open_id,
+                    "union_id": credentials.union_id,
+                    "name": credentials.name,
+                    "access_token": credentials.access_token,
+                    "token_type": credentials.token_type,
+                    "scope": credentials.scope,
+                    "expires_at": credentials.expires_at.map(|timestamp| timestamp.to_rfc3339()),
+                    "domain": credentials.domain,
+                    "open_base_url": credentials.open_base_url
+                }))
+                .into_response(),
+                Err((status, detail)) => error_response(status, detail),
+            }
+        }
+        ("feishu.oauth", "resolve_user_open_id") => {
+            let Some(uid) = user_id else {
+                return error_response(StatusCode::BAD_REQUEST, "缺少 user_id 参数。".to_string());
+            };
+            let open_id = resolve_user_open_id(&state, uid, project_id).await;
+            Json(json!({ "open_id": open_id })).into_response()
+        }
+        ("feishu.oauth", "get_user_avatar_status") => {
+            let Some(uid) = user_id else {
+                return error_response(StatusCode::BAD_REQUEST, "缺少 user_id 参数。".to_string());
+            };
+            Json(get_feishu_avatar_status_payload(&state, uid).await).into_response()
+        }
+        ("feishu.oauth", "fetch_user_avatar") => {
+            let Some(uid) = user_id else {
+                return error_response(StatusCode::BAD_REQUEST, "缺少 user_id 参数。".to_string());
+            };
+            let refresh = payload
+                .get("refresh")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            match fetch_feishu_user_avatar_payload(&state, uid, refresh).await {
+                Ok(result) => Json(result).into_response(),
+                Err((status, detail)) => error_response(status, detail),
+            }
         }
         ("feishu.oauth", "list_accounts") => list_accounts(State(state), headers).await,
-        _ => (
+
+        ("feishu.approval", "get_definition") => {
+            let approval_code = payload
+                .get("approval_code")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            match get_approval_definition(&state, approval_code, project_id, None).await {
+                Ok(result) => Json(result).into_response(),
+                Err(detail) => error_response(StatusCode::BAD_REQUEST, detail),
+            }
+        }
+        ("feishu.approval", "create_approval" | "create_instance") => {
+            match execute_create_approval(&state, &payload, user_id).await {
+                Ok(result) => Json(result).into_response(),
+                Err((status, detail)) => error_response(status, detail),
+            }
+        }
+        ("feishu.approval", "get_approval" | "get_instance") => {
+            let instance_code = payload
+                .get("instance_code")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            match get_approval_instance(&state, instance_code, project_id, None).await {
+                Ok(result) => Json(result).into_response(),
+                Err(detail) => error_response(StatusCode::BAD_REQUEST, detail),
+            }
+        }
+        ("feishu.approval", "cancel_instance") => {
+            let approval_code = payload
+                .get("approval_code")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let instance_code = payload
+                .get("instance_code")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let open_id = payload
+                .get("open_id")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            match cancel_approval_instance(
+                &state,
+                approval_code,
+                instance_code,
+                open_id,
+                project_id,
+                None,
+            )
+            .await
+            {
+                Ok(cancelled) => Json(json!({ "ok": cancelled })).into_response(),
+                Err(detail) => error_response(StatusCode::BAD_REQUEST, detail),
+            }
+        }
+        ("feishu.approval", "approve_task") => {
+            let approval_code = payload
+                .get("approval_code")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let instance_code = payload
+                .get("instance_code")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let open_id = payload
+                .get("open_id")
+                .or_else(|| payload.get("user_id"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let task_id = payload
+                .get("task_id")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let comment = payload
+                .get("comment")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            match operate_approval_task(
+                &state,
+                "approve",
+                approval_code,
+                instance_code,
+                open_id,
+                task_id,
+                comment,
+                project_id,
+            )
+            .await
+            {
+                Ok(result) => Json(result).into_response(),
+                Err(detail) => error_response(StatusCode::BAD_REQUEST, detail),
+            }
+        }
+        ("feishu.approval", "reject_task") => {
+            let approval_code = payload
+                .get("approval_code")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let instance_code = payload
+                .get("instance_code")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let open_id = payload
+                .get("open_id")
+                .or_else(|| payload.get("user_id"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let task_id = payload
+                .get("task_id")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let comment = payload
+                .get("comment")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            match operate_approval_task(
+                &state,
+                "reject",
+                approval_code,
+                instance_code,
+                open_id,
+                task_id,
+                comment,
+                project_id,
+            )
+            .await
+            {
+                Ok(result) => Json(result).into_response(),
+                Err(detail) => error_response(StatusCode::BAD_REQUEST, detail),
+            }
+        }
+        _ => error_response(
             StatusCode::NOT_FOUND,
-            Json(json!({ "error": format!("未知飞书跨插件服务调用：{service_name}.{method}") })),
-        )
-            .into_response(),
+            format!("未知飞书跨插件服务调用：{service_name}.{method}"),
+        ),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aes::Aes256;
+    use aes::cipher::{BlockEncryptMut, KeyIvInit, block_padding::Pkcs7};
     use axum::body::Body;
     use axum::http::Request;
+    use axum::routing::{patch, put};
+    use sha2::{Digest, Sha256};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use tower::ServiceExt;
 
+    type Aes256CbcEncryptor = cbc::Encryptor<Aes256>;
+
+    async fn spawn_mock_server(router: Router) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        format!("http://{address}")
+    }
+
+    async fn read_json_body(response: Response) -> Value {
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    fn encrypt_feishu_test_payload(payload: &Value, encrypt_key: &str) -> String {
+        let key_digest = Sha256::digest(encrypt_key.as_bytes());
+        let initialization_vector = *b"0123456789abcdef";
+        let plaintext = serde_json::to_vec(payload).unwrap();
+        let ciphertext =
+            Aes256CbcEncryptor::new(&key_digest.into(), &initialization_vector.into())
+                .encrypt_padded_vec_mut::<Pkcs7>(&plaintext);
+        let mut combined = Vec::with_capacity(16 + ciphertext.len());
+        combined.extend_from_slice(&initialization_vector);
+        combined.extend_from_slice(&ciphertext);
+        BASE64_STANDARD.encode(combined)
+    }
+
+    fn compute_feishu_signature(
+        timestamp: &str,
+        nonce: &str,
+        encrypt_key: &str,
+        raw_body: &[u8],
+    ) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(timestamp.as_bytes());
+        hasher.update(nonce.as_bytes());
+        hasher.update(encrypt_key.as_bytes());
+        hasher.update(raw_body);
+        hex::encode(hasher.finalize())
+    }
+
     #[test]
-    fn builds_valid_feishu_card_v2() {
+    fn builds_valid_feishu_card_v2_and_decodes_utf8_username() {
         let card = build_approval_card_v2(&ApprovalCardRequest {
             title: "生产发布审批".to_string(),
             subtitle: "核心服务发布".to_string(),
@@ -4022,155 +4032,1516 @@ mod tests {
             build_user_avatar_url(17, "avatars/user_17_95fb03d9dc10.webp"),
             "/api/auth/users/17/avatar/?v=95fb03d9dc10"
         );
+        assert_eq!(
+            security::percent_decode_header_value("%E5%BC%A0%E4%B8%89"),
+            "张三"
+        );
+        let qr_png = feishu_api::generate_qrcode_png_bytes("https://example.com/app.apk", 8, 2)
+            .unwrap();
+        assert_eq!(&qr_png[..8], b"\x89PNG\r\n\x1a\n");
+    }
+
+    #[test]
+    fn verifies_aes_256_cbc_decryption_and_signature_anti_replay() {
+        let encrypt_key = "my-secret-encrypt-key";
+        let original = json!({
+            "challenge": "challenge_123",
+            "token": "tok_abc",
+            "type": "url_verification"
+        });
+        let encrypted = encrypt_feishu_test_payload(&original, encrypt_key);
+        let decrypted = security::decrypt_feishu_payload(&encrypted, encrypt_key).unwrap();
+        assert_eq!(decrypted, original);
+        assert!(security::decrypt_feishu_payload(&encrypted, "wrong-key").is_err());
+
+        let timestamp = Utc::now().timestamp().to_string();
+        let nonce = "nonce-123";
+        let raw_body = json!({ "encrypt": encrypted }).to_string();
+        let valid_signature =
+            compute_feishu_signature(&timestamp, nonce, encrypt_key, raw_body.as_bytes());
+        assert!(security::verify_feishu_signature(
+            &timestamp,
+            nonce,
+            encrypt_key,
+            raw_body.as_bytes(),
+            &valid_signature,
+            300
+        ));
+        assert!(!security::verify_feishu_signature(
+            &timestamp,
+            nonce,
+            encrypt_key,
+            raw_body.as_bytes(),
+            "bad-sig",
+            300
+        ));
+        let expired_timestamp = (Utc::now().timestamp() - 600).to_string();
+        let expired_signature = compute_feishu_signature(
+            &expired_timestamp,
+            nonce,
+            encrypt_key,
+            raw_body.as_bytes(),
+        );
+        assert!(!security::verify_feishu_signature(
+            &expired_timestamp,
+            nonce,
+            encrypt_key,
+            raw_body.as_bytes(),
+            &expired_signature,
+            300
+        ));
     }
 
     #[tokio::test]
-    async fn handles_card_challenge_approvals_and_oauth_urls_from_host_config() {
+    async fn enforces_ws_apps_auth_fail_closed_and_string_config_version() {
         let mock_host = Router::new().route(
             "/_internal/host/plugins/feishu/config",
             get(|| async {
                 Json(json!({
                     "config": {
                         "domain": "feishu",
-                        "app_id": "cli_test_app_id",
-                        "redirect_uri": "http://wf.devops.gem.io/feishu-callback",
-                        "oauth_scopes": "contact:user.base:readonly offline_access",
-                        "login_enabled": true
+                        "app_id": "cli_gw_app",
+                        "callback_mode": "long_connection"
                     },
                     "secrets": {
-                        "app_secret": "decrypted-secret"
+                        "app_secret": "top-secret-value"
                     }
                 }))
             }),
         );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            let _ = axum::serve(listener, mock_host).await;
-        });
+        let host_url = spawn_mock_server(mock_host).await;
 
+        let unset_state = Arc::new(LarkPluginState::with_pg(
+            None,
+            host_url.clone(),
+            "jwt-secret".to_string(),
+            None,
+            String::new(),
+        ));
+        let unset_service = build_service(unset_state);
+        let anon_response = unset_service
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/feishu/internal/ws-apps/")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(anon_response.status(), StatusCode::UNAUTHORIZED);
+
+        let secured_state = Arc::new(LarkPluginState::with_pg(
+            None,
+            host_url,
+            "jwt-secret".to_string(),
+            None,
+            "gw-secret-token".to_string(),
+        ));
+        let secured_service = build_service(secured_state);
+
+        let bad_token = secured_service
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/feishu/internal/ws-apps/")
+                    .header("authorization", "Bearer wrong-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_token.status(), StatusCode::UNAUTHORIZED);
+
+        let ok_response = secured_service
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/feishu/internal/ws-apps/")
+                    .header("authorization", "Bearer gw-secret-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_response.status(), StatusCode::OK);
+        let body = read_json_body(ok_response).await;
+        assert!(body["config_version"].is_string());
+        assert_eq!(body["primary_app_id"], json!("cli_gw_app"));
+        assert_eq!(body["apps"][0]["app_secret"], json!("top-secret-value"));
+
+        let unauth_event = secured_service
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/feishu/internal/ws-event/")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "event_type": "x", "payload": {} }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth_event.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn splits_masks_and_pushes_gateway_on_global_and_project_config_handlers() {
+        let gateway_push_hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = gateway_push_hits.clone();
+        let mock_gateway = Router::new().route(
+            "/internal/apps",
+            put(move |Json(payload): Json<Value>| {
+                let counter = hits_clone.clone();
+                async move {
+                    assert!(payload["config_version"].is_string());
+                    assert!(!payload["config_version"].as_str().unwrap().is_empty());
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({ "synced": 1 }))
+                }
+            }),
+        );
+        let gateway_url = spawn_mock_server(mock_gateway).await;
+        let gateway_url_for_host = gateway_url.clone();
+
+        let mock_host = Router::new()
+            .route(
+                "/_internal/host/crypto/encrypt",
+                post(|Json(body): Json<Value>| async move {
+                    let plain = body["plaintext"].as_str().unwrap();
+                    Json(json!({ "ciphertext": format!("enc:{plain}") }))
+                }),
+            )
+            .route(
+                "/_internal/host/crypto/decrypt",
+                post(|Json(body): Json<Value>| async move {
+                    let cipher = body["ciphertext"].as_str().unwrap();
+                    let plain = cipher.strip_prefix("enc:").unwrap_or(cipher);
+                    Json(json!({ "plaintext": plain }))
+                }),
+            )
+            .route(
+                "/_internal/host/managed-services/feishu/gateway",
+                get(move || {
+                    let url = gateway_url_for_host.clone();
+                    async move {
+                        Json(json!({
+                            "endpoint_url": url,
+                            "auth_token": "enc:gw-tok",
+                            "status": "READY"
+                        }))
+                    }
+                }),
+            );
+        let host_url = spawn_mock_server(mock_host).await;
         let state = Arc::new(LarkPluginState::with_pg(
             None,
-            format!("http://{addr}"),
-            "test-secret".to_string(),
+            host_url,
+            "jwt-secret".to_string(),
+            None,
+            "gw-tok".to_string(),
+        ));
+        let service = build_service(state);
+
+        let split_res = service
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/_internal/config/global/validate_and_split")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "raw_config": {
+                                "domain": "lark",
+                                "app_id": "cli_global",
+                                "app_secret": "super-secret-value-123",
+                                "verification_token": "verify-tok-999",
+                                "encrypt_key": "encrypt-key-888",
+                                "redirect_uri": "https://example.com/feishu-callback"
+                            },
+                            "existing_config": {},
+                            "existing_secrets": {}
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(split_res.status(), StatusCode::OK);
+        let split_json = read_json_body(split_res).await;
+        assert!(split_json["config"].get("app_secret").is_none());
+        assert_eq!(
+            split_json["secrets"]["app_secret_encrypted"],
+            json!("enc:super-secret-value-123")
+        );
+        assert_eq!(
+            split_json["secrets"]["verification_token_encrypted"],
+            json!("enc:verify-tok-999")
+        );
+        assert_eq!(
+            split_json["secrets"]["encrypt_key_encrypted"],
+            json!("enc:encrypt-key-888")
+        );
+
+        let serialize_res = service
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/_internal/config/global/serialize")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "config": split_json["config"],
+                            "secrets": split_json["secrets"]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(serialize_res.status(), StatusCode::OK);
+        let serialized = read_json_body(serialize_res).await;
+        assert_eq!(serialized["config"]["app_secret"], json!("super-***"));
+        assert_eq!(serialized["config"]["has_app_secret"], json!(true));
+        assert_eq!(serialized["config"]["has_verification_token"], json!(true));
+        assert_eq!(serialized["config"]["has_encrypt_key"], json!(true));
+
+        let proj_split = service
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/_internal/config/project/validate_and_split")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "raw_config": {
+                                "override_credentials": true,
+                                "app_id": "cli_proj",
+                                "app_secret": "proj-secret-456",
+                                "webhook_enabled": true,
+                                "webhook_url": "https://open.feishu.cn/open-apis/bot/v2/hook/abc",
+                                "webhook_secret": "hook-secret-777"
+                            },
+                            "existing_config": {},
+                            "existing_secrets": {}
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(proj_split.status(), StatusCode::OK);
+        let proj_json = read_json_body(proj_split).await;
+        assert!(proj_json["config"].get("webhook_secret").is_none());
+        assert_eq!(
+            proj_json["secrets"]["webhook_secret_encrypted"],
+            json!("enc:hook-secret-777")
+        );
+
+        let proj_ser = service
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/_internal/config/project/serialize")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "config": proj_json["config"],
+                            "secrets": proj_json["secrets"]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(proj_ser.status(), StatusCode::OK);
+        let proj_ser_json = read_json_body(proj_ser).await;
+        assert_eq!(proj_ser_json["config"]["webhook_secret"], json!("hook-s***"));
+        assert_eq!(proj_ser_json["config"]["has_webhook_secret"], json!(true));
+
+        let after_save = service
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/_internal/config/global/after_save")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(after_save.status(), StatusCode::OK);
+        assert_eq!(gateway_push_hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn verifies_http_callback_decryption_signature_and_health_version() {
+        let encrypt_key = "enc_key_cb_test";
+        let verify_token = "verify_tok_cb_test";
+        let mock_host = Router::new().route(
+            "/_internal/host/plugins/feishu/config",
+            get(move || async move {
+                Json(json!({
+                    "config": {
+                        "domain": "feishu",
+                        "app_id": "cli_cb_app",
+                        "redirect_uri": "https://wf.example.com/feishu-callback"
+                    },
+                    "secrets": {
+                        "app_secret": "sec_cb",
+                        "encrypt_key": encrypt_key,
+                        "verification_token": verify_token
+                    }
+                }))
+            }),
+        );
+        let host_url = spawn_mock_server(mock_host).await;
+        let state = Arc::new(LarkPluginState::with_pg(
+            None,
+            host_url,
+            "jwt-secret".to_string(),
             None,
             String::new(),
         ));
         let service = build_service(state);
 
-        let login_status_res = service
+        let health = service
             .clone()
             .oneshot(
                 Request::builder()
                     .method("GET")
-                    .uri("/api/feishu/login-status/")
+                    .uri("/_internal/health")
                     .body(Body::empty())
                     .unwrap(),
             )
             .await
             .unwrap();
-        let bytes = axum::body::to_bytes(login_status_res.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        assert_eq!(
-            serde_json::from_slice::<Value>(&bytes).unwrap(),
-            json!({ "login_enabled": true, "domain": "feishu" })
-        );
+        let health_json = read_json_body(health).await;
+        assert_eq!(health_json["version"], json!(env!("CARGO_PKG_VERSION")));
 
-        let login_url_res = service
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("GET")
-                    .uri("/api/auth/feishu/login_url/")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        let bytes = axum::body::to_bytes(login_url_res.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let login_url_json: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(
-            login_url_json["authorize_url"],
-            json!("https://accounts.feishu.cn/open-apis/authen/v1/authorize?app_id=cli_test_app_id&redirect_uri=http%3A%2F%2Fwf.devops.gem.io%2Ffeishu-callback&scope=contact%3Auser.base%3Areadonly+offline_access")
-        );
+        let inner = json!({
+            "type": "url_verification",
+            "challenge": "chal_xyz_789",
+            "token": verify_token
+        });
+        let encrypted_body = json!({
+            "encrypt": encrypt_feishu_test_payload(&inner, encrypt_key)
+        })
+        .to_string();
+        let timestamp = Utc::now().timestamp().to_string();
+        let nonce = "n-1001";
+        let valid_signature =
+            compute_feishu_signature(&timestamp, nonce, encrypt_key, encrypted_body.as_bytes());
 
-        let qr_res = service
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("GET")
-                    .uri("/api/auth/feishu/qr_login_url/")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        let bytes = axum::body::to_bytes(qr_res.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let qr_json: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(
-            qr_json["goto_url"],
-            json!("https://passport.feishu.cn/suite/passport/oauth/authorize?client_id=cli_test_app_id&redirect_uri=http%3A%2F%2Fwf.devops.gem.io%2Ffeishu-callback&response_type=code&state=")
-        );
-        assert_eq!(
-            qr_json["redirect_url_with_code"],
-            json!("https://passport.feishu.cn/suite/passport/oauth/authorize?client_id=cli_test_app_id&redirect_uri=http%3A%2F%2Fwf.devops.gem.io%2Ffeishu-callback&response_type=code&state=&tmp_code={tmp_code}")
-        );
-
-        let avatar_res = service
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("GET")
-                    .uri("/api/auth/feishu/avatar/")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        let bytes = axum::body::to_bytes(avatar_res.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let avatar_json: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(avatar_json["configured"], json!(true));
-        assert_eq!(avatar_json["available"], json!(false));
-        assert_eq!(avatar_json["reason"], json!("请先绑定飞书账号"));
-
-        let challenge_res = service
+        let bad_sig_res = service
             .clone()
             .oneshot(
                 Request::builder()
                     .method("POST")
                     .uri("/api/feishu/card-callback/")
                     .header("content-type", "application/json")
-                    .body(Body::from(json!({ "challenge": "abc-123" }).to_string()))
+                    .header("x-lark-request-timestamp", &timestamp)
+                    .header("x-lark-request-nonce", nonce)
+                    .header("x-lark-signature", "invalid-signature")
+                    .body(Body::from(encrypted_body.clone()))
                     .unwrap(),
             )
             .await
             .unwrap();
-        let bytes = axum::body::to_bytes(challenge_res.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        assert_eq!(
-            serde_json::from_slice::<Value>(&bytes).unwrap()["challenge"],
-            json!("abc-123")
-        );
+        assert_eq!(bad_sig_res.status(), StatusCode::FORBIDDEN);
 
-        let create_res = service
+        let ok_res = service
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/api/feishu/approvals/instances/")
+                    .uri("/api/feishu/card-callback/")
                     .header("content-type", "application/json")
-                    .body(Body::from(json!({ "approval_code": "RELEASE_01" }).to_string()))
+                    .header("x-lark-request-timestamp", &timestamp)
+                    .header("x-lark-request-nonce", nonce)
+                    .header("x-lark-signature", &valid_signature)
+                    .body(Body::from(encrypted_body))
                     .unwrap(),
             )
             .await
             .unwrap();
-        assert_eq!(create_res.status(), StatusCode::CREATED);
+        assert_eq!(ok_res.status(), StatusCode::OK);
+        assert_eq!(
+            read_json_body(ok_res).await,
+            json!({ "challenge": "chal_xyz_789" })
+        );
+    }
+
+    #[tokio::test]
+    async fn enforces_fail_closed_auth_rbac_and_30mb_file_guard() {
+        let state = Arc::new(LarkPluginState::with_pg(
+            None,
+            "http://127.0.0.1:9".to_string(),
+            "jwt-secret".to_string(),
+            None,
+            String::new(),
+        ));
+        let service = build_service(state);
+
+        for (method, uri) in [
+            ("GET", "/api/feishu/worker-status/"),
+            ("GET", "/api/feishu/bound-users/"),
+            ("GET", "/api/feishu/users/"),
+            ("GET", "/api/feishu/chats/"),
+            ("GET", "/api/auth/feishu/avatar/"),
+            ("POST", "/api/feishu/test-connection/"),
+            ("POST", "/api/feishu/send-test-card/"),
+            ("POST", "/api/feishu/approvals/instances/"),
+        ] {
+            let body = if method == "POST" {
+                Body::from("{}")
+            } else {
+                Body::empty()
+            };
+            let response = service
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .header("content-type", "application/json")
+                        .body(body)
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::UNAUTHORIZED,
+                "route {method} {uri} must reject anonymous caller"
+            );
+        }
+
+        let reporter_test_conn = service
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/feishu/test-connection/")
+                    .header("content-type", "application/json")
+                    .header("x-tasknexus-user-id", "7")
+                    .header("x-tasknexus-role", "REPORTER")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reporter_test_conn.status(), StatusCode::FORBIDDEN);
+
+        let reporter_send_test = service
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/feishu/send-test-card/")
+                    .header("content-type", "application/json")
+                    .header("x-tasknexus-user-id", "7")
+                    .header("x-tasknexus-role", "DEVELOPER")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reporter_send_test.status(), StatusCode::FORBIDDEN);
+
+        let huge_base64 = BASE64_STANDARD.encode(vec![b'a'; MAX_FILE_UPLOAD_BYTES + 1]);
+        let oversized_res = service
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/_internal/mcp/feishu_send_file/call")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "arguments": {
+                                "receive_id_type": "chat_id",
+                                "receive_id": "oc_1",
+                                "filename": "huge.bin",
+                                "content_base64": huge_base64
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(oversized_res.status(), StatusCode::BAD_REQUEST);
+        assert!(
+            read_json_body(oversized_res).await["detail"]
+                .as_str()
+                .unwrap()
+                .contains("30 MB")
+        );
+    }
+
+    #[tokio::test]
+    async fn routes_feishu_docs_messaging_oauth_approval_and_hooks_end_to_end() {
+        let urgent_hits = Arc::new(AtomicUsize::new(0));
+        let image_hits = Arc::new(AtomicUsize::new(0));
+        let reply_hits = Arc::new(AtomicUsize::new(0));
+        let file_upload_hits = Arc::new(AtomicUsize::new(0));
+        let urgent_clone = urgent_hits.clone();
+        let image_clone = image_hits.clone();
+        let reply_clone = reply_hits.clone();
+        let file_clone = file_upload_hits.clone();
+
+        let mock_feishu = Router::new()
+            .route(
+                "/open-apis/auth/v3/tenant_access_token/internal",
+                post(|| async {
+                    Json(json!({
+                        "code": 0,
+                        "tenant_access_token": "t-mock-token",
+                        "expire": 7200
+                    }))
+                }),
+            )
+            .route(
+                "/open-apis/authen/v2/oauth/token",
+                post(|| async {
+                    Json(json!({
+                        "code": 0,
+                        "access_token": "u-refreshed-token",
+                        "refresh_token": "ur-refreshed-2",
+                        "expires_in": 7200,
+                        "token_type": "Bearer",
+                        "scope": "contact:user.base:readonly offline_access"
+                    }))
+                }),
+            )
+            .route(
+                "/open-apis/im/v1/images",
+                post(move || {
+                    let counter = image_clone.clone();
+                    async move {
+                        let count = counter.fetch_add(1, Ordering::SeqCst) + 1;
+                        Json(json!({ "code": 0, "data": { "image_key": format!("img_qr_{count}") } }))
+                    }
+                }),
+            )
+            .route(
+                "/open-apis/im/v1/files",
+                post(move || {
+                    let counter = file_clone.clone();
+                    async move {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        Json(json!({ "code": 0, "data": { "file_key": "file_key_123" } }))
+                    }
+                }),
+            )
+            .route(
+                "/open-apis/im/v1/messages",
+                post(|| async {
+                    Json(json!({ "code": 0, "data": { "message_id": "om_sent_1" } }))
+                }),
+            )
+            .route(
+                "/open-apis/im/v1/messages/{message_id}/reply",
+                post(move || {
+                    let counter = reply_clone.clone();
+                    async move {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        Json(json!({ "code": 0, "data": { "message_id": "om_reply_2" } }))
+                    }
+                }),
+            )
+            .route(
+                "/open-apis/im/v1/messages/{message_id}/urgent_app",
+                patch(move || {
+                    let counter = urgent_clone.clone();
+                    async move {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        Json(json!({ "code": 0, "data": { "invalid_user_id_list": [] } }))
+                    }
+                }),
+            )
+            .route(
+                "/open-apis/approval/v4/approvals/{code}",
+                get(|Path(code): Path<String>| async move {
+                    Json(json!({
+                        "code": 0,
+                        "data": {
+                            "approval_name": format!("审批_{code}"),
+                            "status": "ACTIVE",
+                            "form": "[{\"id\":\"w1\",\"type\":\"input\",\"name\":\"说明\"}]",
+                            "node_list": []
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/open-apis/approval/v4/approvals/{code}/subscribe",
+                post(|| async { Json(json!({ "code": 0 })) }),
+            )
+            .route(
+                "/open-apis/approval/v4/instances",
+                post(|| async {
+                    Json(json!({ "code": 0, "data": { "instance_code": "INST_REAL_V4" } }))
+                }),
+            )
+            .route(
+                "/open-apis/approval/v4/instances/{instance_code}",
+                get(|Path(code): Path<String>| async move {
+                    Json(json!({
+                        "code": 0,
+                        "data": {
+                            "approval_code": "AP_01",
+                            "approval_name": "发布审批",
+                            "status": "PENDING",
+                            "open_id": "ou_applicant",
+                            "timeline": [],
+                            "task_list": []
+                        },
+                        "queried": code
+                    }))
+                }),
+            )
+            .route(
+                "/open-apis/wiki/v2/spaces",
+                get(|| async {
+                    Json(json!({
+                        "code": 0,
+                        "data": {
+                            "items": [{ "space_id": "sp_1", "name": "研发知识库" }],
+                            "has_more": false
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/open-apis/wiki/v2/spaces/get_node",
+                get(|| async {
+                    Json(json!({
+                        "code": 0,
+                        "data": {
+                            "node": {
+                                "obj_type": "docx",
+                                "obj_token": "doxcn_resolved",
+                                "title": "发布手册"
+                            }
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/open-apis/wiki/v2/spaces/{space_id}/nodes",
+                get(|| async {
+                    Json(json!({
+                        "code": 0,
+                        "data": {
+                            "items": [{
+                                "node_token": "wik_child_1",
+                                "obj_token": "dox_child_1",
+                                "obj_type": "docx",
+                                "title": "子文档",
+                                "has_child": false
+                            }]
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/open-apis/docx/v1/documents/{doc_id}/raw_content",
+                get(|| async {
+                    Json(json!({ "code": 0, "data": { "content": "飞书云文档正文内容" } }))
+                }),
+            )
+            .route(
+                "/open-apis/docx/v1/documents/{doc_id}/blocks",
+                get(|| async {
+                    Json(json!({
+                        "code": 0,
+                        "data": {
+                            "items": [{ "block_id": "blk_1", "block_type": 2 }],
+                            "has_more": false
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/open-apis/contact/v3/users/find_by_department",
+                get(|| async {
+                    Json(json!({
+                        "code": 0,
+                        "data": {
+                            "items": [
+                                { "open_id": "ou_dir_1", "name": "王五" },
+                                { "open_id": "ou_bound_1", "name": "张三目录名" }
+                            ],
+                            "has_more": false
+                        }
+                    }))
+                }),
+            );
+        let feishu_base = spawn_mock_server(mock_feishu).await;
+
+        let mock_host = Router::new()
+            .route(
+                "/_internal/host/plugins/feishu/config",
+                get(|| async {
+                    Json(json!({
+                        "config": {
+                            "domain": "feishu",
+                            "app_id": "cli_e2e",
+                            "redirect_uri": "https://wf.example.com/feishu-callback",
+                            "site_url": "https://wf.example.com",
+                            "callback_mode": "long_connection"
+                        },
+                        "secrets": {
+                            "app_secret": "sec_e2e"
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/_internal/host/crypto/encrypt",
+                post(|Json(body): Json<Value>| async move {
+                    Json(json!({ "ciphertext": format!("enc:{}", body["plaintext"].as_str().unwrap()) }))
+                }),
+            )
+            .route(
+                "/_internal/host/crypto/decrypt",
+                post(|Json(body): Json<Value>| async move {
+                    let text = body["ciphertext"].as_str().unwrap();
+                    Json(json!({ "plaintext": text.strip_prefix("enc:").unwrap_or(text) }))
+                }),
+            );
+        let host_url = spawn_mock_server(mock_host).await;
+
+        let mut plugin_state = LarkPluginState::with_pg(
+            None,
+            host_url,
+            "jwt-secret".to_string(),
+            None,
+            "gw-tok".to_string(),
+        );
+        plugin_state.open_api_base_override = Some(feishu_base);
+        plugin_state.bindings.insert(
+            "42".to_string(),
+            json!({
+                "user_id": 42,
+                "open_id": "ou_bound_1",
+                "union_id": "on_union_42",
+                "feishu_name": "张三",
+                "username": "zhangsan",
+                "extra": {
+                    "access_token_encrypted": "enc:u-expired",
+                    "refresh_token_encrypted": "enc:ur-old",
+                    "expires_at": (Utc::now() - Duration::minutes(10)).to_rfc3339(),
+                    "domain": "feishu",
+                    "token_type": "Bearer",
+                    "scope": "contact:user.base:readonly offline_access"
+                }
+            }),
+        );
+        let state = Arc::new(plugin_state);
+        let service = build_service(state);
+
+        let spaces_res = service
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/_internal/services/feishu.docs/call")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "method": "list_wiki_spaces", "payload": {} }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(spaces_res.status(), StatusCode::OK);
+        assert_eq!(
+            read_json_body(spaces_res).await["spaces"][0]["space_id"],
+            json!("sp_1")
+        );
+
+        let doc_res = service
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/_internal/services/feishu.docs/call")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "method": "fetch_document_content",
+                            "payload": { "document_url_or_token": "https://example.feishu.cn/wiki/wik_node_1" }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(doc_res.status(), StatusCode::OK);
+        let doc_json = read_json_body(doc_res).await;
+        assert_eq!(doc_json["token"], json!("doxcn_resolved"));
+        assert_eq!(doc_json["title"], json!("发布手册"));
+        assert_eq!(doc_json["content"], json!("飞书云文档正文内容"));
+
+        let children_res = service
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/_internal/services/feishu.docs/call")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "method": "list_wiki_children",
+                            "payload": { "space_id": "sp_1" }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(children_res.status(), StatusCode::OK);
+        assert_eq!(
+            read_json_body(children_res).await[0]["node_token"],
+            json!("wik_child_1")
+        );
+
+        let blocks_res = service
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/_internal/services/feishu.docs/call")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "method": "get_document_blocks",
+                            "payload": { "document_id": "doxcn_resolved" }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(blocks_res.status(), StatusCode::OK);
+        assert_eq!(
+            read_json_body(blocks_res).await["blocks"][0]["block_id"],
+            json!("blk_1")
+        );
+
+        let env_res = service
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/_internal/third_party_accounts/resolve_env")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "provider": "feishu", "user_id": 42 }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(env_res.status(), StatusCode::OK);
+        let env_json = read_json_body(env_res).await;
+        assert_eq!(env_json["env"]["AUTH_FEISHU_OPEN_ID"], json!("ou_bound_1"));
+        assert_eq!(
+            env_json["env"]["AUTH_FEISHU_ACCESS_TOKEN"],
+            json!("u-refreshed-token")
+        );
+
+        let appr_create = service
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/_internal/services/feishu.approval/call")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "method": "create_instance",
+                            "payload": {
+                                "approval_code": "AP_01",
+                                "open_id": "ou_applicant",
+                                "form": []
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(appr_create.status(), StatusCode::OK);
+        assert_eq!(
+            read_json_body(appr_create).await["instance_code"],
+            json!("INST_REAL_V4")
+        );
+
+        let appr_def = service
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/_internal/services/feishu.approval/call")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "method": "get_definition",
+                            "payload": { "approval_code": "AP_01" }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(appr_def.status(), StatusCode::OK);
+        assert_eq!(
+            read_json_body(appr_def).await["approval_name"],
+            json!("审批_AP_01")
+        );
+
+        let send_file_res = service
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/_internal/components/feishu_send_file/execute")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "inputs": {
+                                "receive_id_type": "chat_id",
+                                "receive_id": "oc_release",
+                                "filename": "report.pdf",
+                                "content_text": "build report"
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(send_file_res.status(), StatusCode::OK);
+        let send_file_json = read_json_body(send_file_res).await;
+        assert_eq!(send_file_json["outputs"]["file_key"], json!("file_key_123"));
+        assert_eq!(send_file_json["outputs"]["message_id"], json!("om_sent_1"));
+        assert_eq!(file_upload_hits.load(Ordering::SeqCst), 1);
+
+        let mcp_users = service
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/_internal/mcp/feishu_list_users/call")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "arguments": { "keyword": "zhangsan" } }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mcp_users.status(), StatusCode::OK);
+        let mcp_users_json = read_json_body(mcp_users).await;
+        assert_eq!(mcp_users_json["users"].as_array().unwrap().len(), 1);
+        assert_eq!(mcp_users_json["users"][0]["source"], json!("bound"));
+
+        let hook_payload = json!({
+            "task_id": 9001,
+            "status": "FAILED",
+            "task_name": "发版任务",
+            "workflow_name": "生产发布",
+            "notify_enabled": true,
+            "notify_user_ids": [42],
+            "notify_channels": {
+                "feishu": {
+                    "enabled": true,
+                    "targets": ["ou_extra", "oc_chat_1"],
+                    "urgent_mode": "app"
+                }
+            },
+            "links": [
+                {
+                    "label": "下载安装包",
+                    "url": "https://cdn.example.com/pkg.apk",
+                    "show_qrcode": true
+                }
+            ]
+        });
+        let first_hook = service
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/_internal/hooks/task_terminal")
+                    .header("content-type", "application/json")
+                    .body(Body::from(hook_payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(first_hook.status(), StatusCode::OK);
+        let first_hook_json = read_json_body(first_hook).await;
+        assert_eq!(first_hook_json["delivered"], json!(3));
+        assert_eq!(image_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(urgent_hits.load(Ordering::SeqCst), 3);
+
+        let second_hook = service
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/_internal/hooks/task_waiting_approval")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "task_id": 9001,
+                            "backend_node_id": "node_gate",
+                            "title": "发布确认",
+                            "instructions": "核对镜像版本",
+                            "notify_enabled": true,
+                            "notify_user_ids": [42],
+                            "notify_channels": {
+                                "feishu": {
+                                    "enabled": true,
+                                    "targets": ["ou_extra", "oc_chat_1"],
+                                    "urgent_mode": "app"
+                                }
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(second_hook.status(), StatusCode::OK);
+        assert_eq!(reply_hits.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn builds_notification_cards_with_interactive_and_webhook_variants() {
+        let intervention_card = notifications::build_manual_intervention_card(
+            &notifications::ManualInterventionCardInput {
+                task_id: 12,
+                project_id: Some(3),
+                backend_node_id: "node_err",
+                title: "❌ 节点失败",
+                message: "构建失败",
+                card_color: "red",
+                can_retry: true,
+                can_skip: true,
+                can_revoke: true,
+                error_summary: "Exit code 1",
+                detail_url: "https://wf.example.com/tasks/12",
+                include_interactive_actions: true,
+            },
+        );
+        let elements = intervention_card["body"]["elements"].as_array().unwrap();
+        assert!(elements.iter().any(|el| el["tag"] == json!("collapsible_panel")));
+        assert!(elements.iter().any(|el| {
+            el["tag"] == json!("button")
+                && el["behaviors"][0]["value"]["action_type"] == json!("feishu_task_intervention")
+        }));
+
+        let approval_card = notifications::build_waiting_approval_card(
+            &notifications::WaitingApprovalCardInput {
+                task_id: 12,
+                project_id: Some(3),
+                backend_node_id: "node_gate",
+                task_name: "发版",
+                workflow_name: "发布流",
+                approval_title: "正式上线",
+                instructions: "确认回滚预案",
+                detail_url: "https://wf.example.com/tasks/12",
+                include_interactive_actions: true,
+            },
+        );
+        let approval_elements = approval_card["body"]["elements"].as_array().unwrap();
+        assert!(approval_elements.iter().any(|el| el["tag"] == json!("form")));
+
+        let interaction_card = notifications::build_waiting_interaction_card(
+            12,
+            "发版",
+            "发布流",
+            "AI 决策",
+            "确认是否继续",
+            "https://wf.example.com/tasks/12/chat",
+            "https://wf.example.com/tasks/12",
+        );
+        let interaction_elements = interaction_card["body"]["elements"].as_array().unwrap();
+        assert!(interaction_elements.iter().any(|element| {
+            element["tag"] == json!("button")
+                && element["behaviors"][0]["default_url"]
+                    == json!("https://wf.example.com/tasks/12/chat")
+        }));
+    }
+
+    #[tokio::test]
+    async fn dispatches_intervention_and_approval_callbacks_via_host_api_and_syncs_avatar() {
+        let retry_hits = Arc::new(AtomicUsize::new(0));
+        let approval_hits = Arc::new(AtomicUsize::new(0));
+        let card_update_hits = Arc::new(AtomicUsize::new(0));
+        let avatar_sync_hits = Arc::new(AtomicUsize::new(0));
+        let retry_clone = retry_hits.clone();
+        let approval_clone = approval_hits.clone();
+        let card_update_clone = card_update_hits.clone();
+        let avatar_sync_clone = avatar_sync_hits.clone();
+
+        let mock_feishu = Router::new()
+            .route(
+                "/open-apis/auth/v3/tenant_access_token/internal",
+                post(|| async {
+                    Json(json!({
+                        "code": 0,
+                        "tenant_access_token": "t-cb-tok",
+                        "expire": 7200
+                    }))
+                }),
+            )
+            .route(
+                "/open-apis/im/v1/messages/{message_id}",
+                patch(move || {
+                    let counter = card_update_clone.clone();
+                    async move {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        Json(json!({ "code": 0 }))
+                    }
+                }),
+            )
+            .route(
+                "/open-apis/im/v1/messages",
+                post(|Json(body): Json<Value>| async move {
+                    let content = body["content"].as_str().unwrap_or("");
+                    assert!(content.contains("张三"));
+                    Json(json!({ "code": 0, "data": { "message_id": "om_utf8_1" } }))
+                }),
+            )
+            .route(
+                "/open-apis/approval/v4/tasks/approve",
+                post(|| async { Json(json!({ "code": 0 })) }),
+            )
+            .route(
+                "/open-apis/approval/v4/tasks/reject",
+                post(|| async { Json(json!({ "code": 0 })) }),
+            )
+            .route(
+                "/open-apis/approval/v4/instances/cancel",
+                post(|| async { Json(json!({ "code": 0 })) }),
+            );
+        let feishu_base = spawn_mock_server(mock_feishu).await;
+
+        let mock_host = Router::new()
+            .route(
+                "/_internal/host/plugins/feishu/config",
+                get(|| async {
+                    Json(json!({
+                        "config": {
+                            "domain": "feishu",
+                            "app_id": "cli_cb_test",
+                            "redirect_uri": "https://wf.example.com/feishu-callback",
+                            "callback_mode": "long_connection"
+                        },
+                        "secrets": { "app_secret": "sec_cb_test" }
+                    }))
+                }),
+            )
+            .route(
+                "/api/tasks/{task_id}/node_retry",
+                post(move |headers: HeaderMap, Json(body): Json<Value>| {
+                    let counter = retry_clone.clone();
+                    async move {
+                        assert!(headers.get("authorization").is_some());
+                        assert_eq!(body["node_id"], json!("node_fail_1"));
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        Json(json!({ "ok": true }))
+                    }
+                }),
+            )
+            .route(
+                "/api/tasks/{task_id}/node_approval",
+                post(move |headers: HeaderMap, Json(body): Json<Value>| {
+                    let counter = approval_clone.clone();
+                    async move {
+                        assert!(headers.get("authorization").is_some());
+                        assert_eq!(body["action"], json!("approve"));
+                        assert_eq!(body["comment"], json!("确认上线"));
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        Json(json!({ "ok": true }))
+                    }
+                }),
+            )
+            .route(
+                "/_internal/host/users/{user_id}/avatar-sync-if-empty",
+                post(move |Json(body): Json<Value>| {
+                    let counter = avatar_sync_clone.clone();
+                    async move {
+                        assert_eq!(body["source"], json!("feishu"));
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        Json(json!({ "synced": true }))
+                    }
+                }),
+            );
+        let host_url = spawn_mock_server(mock_host).await;
+
+        let mut plugin_state = LarkPluginState::with_pg(
+            None,
+            host_url,
+            "test-jwt-secret".to_string(),
+            None,
+            "gw-tok-cb".to_string(),
+        );
+        plugin_state.open_api_base_override = Some(feishu_base);
+        let state = Arc::new(plugin_state);
+        let service = build_service(state);
+
+        let bind_response = service
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/feishu/bind/")
+                    .header("content-type", "application/json")
+                    .header("x-tasknexus-user-id", "7")
+                    .header("x-tasknexus-username", "%E5%BC%A0%E4%B8%89")
+                    .body(Body::from(
+                        json!({
+                            "open_id": "ou_zhangsan",
+                            "feishu_name": "张三",
+                            "avatar_url": "https://cdn.example.com/avatar.png"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bind_response.status(), StatusCode::OK);
+        assert_eq!(avatar_sync_hits.load(Ordering::SeqCst), 1);
+
+        let test_card_response = service
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/feishu/send-test-card/")
+                    .header("content-type", "application/json")
+                    .header("x-tasknexus-user-id", "7")
+                    .header("x-tasknexus-username", "%E5%BC%A0%E4%B8%89")
+                    .header("x-tasknexus-role", "OWNER")
+                    .body(Body::from(
+                        json!({ "target_type": "open_id", "target_id": "ou_zhangsan" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(test_card_response.status(), StatusCode::OK);
+
+        let unbound_callback = service
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/feishu/internal/ws-event/")
+                    .header("content-type", "application/json")
+                    .header("authorization", "Bearer gw-tok-cb")
+                    .body(Body::from(
+                        json!({
+                            "event_type": "card.action.trigger",
+                            "app_id": "cli_cb_test",
+                            "payload": {
+                                "event": {
+                                    "action": {
+                                        "value": {
+                                            "action_type": "feishu_task_intervention",
+                                            "task_id": 55,
+                                            "backend_node_id": "node_fail_1",
+                                            "intervention_action": "retry"
+                                        }
+                                    },
+                                    "operator": { "open_id": "ou_stranger" },
+                                    "context": { "open_message_id": "om_1" }
+                                }
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unbound_callback.status(), StatusCode::OK);
+        assert_eq!(read_json_body(unbound_callback).await["toast"]["type"], json!("error"));
+
+        let retry_callback = service
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/feishu/internal/ws-event/")
+                    .header("content-type", "application/json")
+                    .header("authorization", "Bearer gw-tok-cb")
+                    .body(Body::from(
+                        json!({
+                            "event_type": "card.action.trigger",
+                            "app_id": "cli_cb_test",
+                            "payload": {
+                                "event": {
+                                    "action": {
+                                        "value": {
+                                            "action_type": "feishu_task_intervention",
+                                            "task_id": 55,
+                                            "backend_node_id": "node_fail_1",
+                                            "intervention_action": "retry"
+                                        }
+                                    },
+                                    "operator": { "open_id": "ou_zhangsan" },
+                                    "context": { "open_message_id": "om_1" }
+                                }
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(retry_callback.status(), StatusCode::OK);
+        assert_eq!(read_json_body(retry_callback).await["toast"]["type"], json!("success"));
+        assert_eq!(retry_hits.load(Ordering::SeqCst), 1);
+
+        let approval_callback = service
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/feishu/internal/ws-event/")
+                    .header("content-type", "application/json")
+                    .header("authorization", "Bearer gw-tok-cb")
+                    .body(Body::from(
+                        json!({
+                            "event_type": "card.action.trigger",
+                            "app_id": "cli_cb_test",
+                            "payload": {
+                                "event": {
+                                    "action": {
+                                        "value": {
+                                            "action_type": "feishu_manual_approval_gate",
+                                            "task_id": 55,
+                                            "backend_node_id": "node_gate_1",
+                                            "gate_action": "approve"
+                                        },
+                                        "form_value": { "comment": "确认上线" }
+                                    },
+                                    "operator": { "open_id": "ou_zhangsan" },
+                                    "context": { "open_message_id": "om_2" }
+                                }
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(approval_callback.status(), StatusCode::OK);
+        assert_eq!(read_json_body(approval_callback).await["toast"]["type"], json!("success"));
+        assert_eq!(approval_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(card_update_hits.load(Ordering::SeqCst), 2);
+
+        let approve_task_res = service
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/_internal/services/feishu.approval/call")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "method": "approve_task",
+                            "payload": {
+                                "approval_code": "AP_01",
+                                "instance_code": "INST_1",
+                                "open_id": "ou_zhangsan",
+                                "task_id": "task_1",
+                                "comment": "同意"
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(approve_task_res.status(), StatusCode::OK);
+
+        let cancel_res = service
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/_internal/services/feishu.approval/call")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "method": "cancel_instance",
+                            "payload": {
+                                "approval_code": "AP_01",
+                                "instance_code": "INST_1",
+                                "open_id": "ou_zhangsan"
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cancel_res.status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn validates_plugin_manifest_completeness_and_gateway_container_image() {
+        let raw = include_str!("../plugin.json");
+        let manifest: Value = serde_json::from_str(raw).unwrap();
+        assert_eq!(manifest["id"], json!("feishu"));
+        assert_eq!(manifest["version"], json!(env!("CARGO_PKG_VERSION")));
+        assert_eq!(
+            manifest["managed_services"][0]["container"]["image"],
+            json!("registry.cn-hangzhou.aliyuncs.com/tasknexus/feishu-gateway:2.0.0")
+        );
+        assert!(manifest["permissions"].as_object().unwrap().len() >= 6);
+        assert!(!manifest["permission_groups"].as_array().unwrap().is_empty());
+        assert_eq!(
+            manifest["services"],
+            json!(["feishu.messaging", "feishu.oauth", "feishu.approval", "feishu.docs"])
+        );
+        assert!(!manifest["third_party_account_providers"].as_array().unwrap().is_empty());
+        assert!(!manifest["anonymous_routes"].as_array().unwrap().is_empty());
+        for component in manifest["components"].as_array().unwrap() {
+            assert!(component["inputs_schema"]["properties"].is_object());
+            assert!(component["outputs_schema"]["properties"].is_object());
+        }
+        for tool in manifest["mcp_tools"].as_array().unwrap() {
+            assert!(tool["input_schema"]["properties"].is_object());
+        }
     }
 }
