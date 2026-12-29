@@ -1,7 +1,7 @@
 {
   "id": "feishu",
   "name": "飞书集成",
-  "version": "2.2.0",
+  "version": "2.2.1",
   "description": "提供飞书/Lark 多域名与项目级凭证覆盖、扫码与 OAuth 令牌自动刷新、第三方账号环境变量注入、群聊与通讯录参数控件、Card 2.0 表单直批与话题加急通知、链接预览与 ChatOps、文件推送、官方审批 V4、独立托管长连接网关、跨插件服务与 MCP 工具。",
   "author": "TaskNexus",
   "homepage": "https://github.com/TaskNexus/tasknexus-plugin-lark",
@@ -20,7 +20,8 @@
     "entry": "tasknexus_feishu.plugin:FeishuPlugin",
     "app_label": "feishu",
     "python_path": "backend",
-    "requirements": "backend/requirements.txt"
+    "requirements": "backend/requirements.txt",
+    "binary": "bin/tasknexus-plugin-lark-worker"
   },
   "frontend": {
     "entry": "frontend/dist/index.js",
@@ -30,43 +31,125 @@
     "public": true
   },
   "services": [
+    "feishu.messaging",
+    "feishu.oauth",
+    "feishu.approval",
+    "feishu.docs"
+  ],
+  "icon_dark": "_assets/icon_dark.svg",
+  "runtime": "http_worker",
+  "api_mounts": [
+    "/api/auth/feishu",
+    "/api/feishu"
+  ],
+  "components": [
+    {
+      "code": "feishu_send_card",
+      "name": "发送飞书交互卡片",
+      "category": "协作",
+      "version": "1.0.0",
+      "description": "向飞书群聊或个人发送 Card 2.0 消息卡片"
+    },
+    {
+      "code": "feishu_send_file",
+      "name": "发送飞书文件",
+      "category": "协作",
+      "version": "1.0.0",
+      "description": "上传并向飞书会话发送文件附件"
+    },
+    {
+      "code": "feishu_create_approval",
+      "name": "发起飞书审批",
+      "category": "协作",
+      "version": "1.0.0",
+      "description": "发起飞书审批实例并在完成后回调唤醒工作流"
+    }
+  ],
+  "mcp_tools": [
+    {
+      "name": "feishu_get_status",
+      "description": "查询飞书集成与长连接网关健康状态",
+      "input_schema": {
+        "type": "object"
+      }
+    },
+    {
+      "name": "feishu_list_chats",
+      "description": "列出机器人所在的飞书群聊",
+      "input_schema": {
+        "type": "object"
+      }
+    },
+    {
+      "name": "feishu_list_users",
+      "description": "查询飞书可见用户列表",
+      "input_schema": {
+        "type": "object"
+      }
+    },
+    {
+      "name": "feishu_send_card",
+      "description": "发送飞书消息卡片 2.0",
+      "input_schema": {
+        "type": "object",
+        "required": [
+          "receive_id",
+          "title",
+          "content"
+        ]
+      }
+    },
+    {
+      "name": "feishu_send_file",
+      "description": "发送飞书文件",
+      "input_schema": {
+        "type": "object",
+        "required": [
+          "receive_id",
+          "file_path"
+        ]
+      }
+    },
+    {
+      "name": "feishu_create_approval",
+      "description": "发起飞书审批实例",
+      "input_schema": {
+        "type": "object",
+        "required": [
+          "approval_code",
+          "applicant_id"
+        ]
+      }
+    },
+    {
+      "name": "feishu_get_approval",
+      "description": "查询飞书审批实例状态",
+      "input_schema": {
+        "type": "object",
+        "required": [
+          "instance_code"
+        ]
+      }
+    }
+  ],
+  "managed_services": [
     {
       "name": "gateway",
       "display_name": "飞书长连接网关",
       "port": 8790,
       "health_path": "/health",
-      "startup_timeout_seconds": 30,
-      "auth": {
-        "mode": "bearer",
-        "token_env": "FEISHU_GATEWAY_TOKEN"
-      },
+      "auth_token_env": "FEISHU_GATEWAY_TOKEN",
+      "replicas": 1,
+      "binary": "bin/feishu-gateway",
+      "args": [],
       "env": {
         "FEISHU_GATEWAY_BIND": "0.0.0.0:${PORT}",
         "TASKNEXUS_BACKEND_URL": "${HOST_INTERNAL_URL}"
-      },
-      "container": {
-        "image": "registry.cn-hangzhou.aliyuncs.com/tasknexus/feishu-gateway:2.0.0",
-        "resources": {
-          "cpu_request": "50m",
-          "cpu_limit": "500m",
-          "memory_request": "32Mi",
-          "memory_limit": "128Mi"
-        }
-      },
-      "binary": {
-        "platforms": {
-          "linux-amd64": {
-            "url": "http://git.gem.io/api/v4/projects/tasknexus%2Ftasknexus-plugin-registry/packages/generic/feishu-gateway/2.0.0/feishu-gateway-linux-amd64",
-            "sha256": "984c41760ad1ff85e561eb2b6b14e24ab61c7df0d365f755bc2e9463618b1315"
-          },
-          "linux-arm64": {
-            "url": "http://git.gem.io/api/v4/projects/tasknexus%2Ftasknexus-plugin-registry/packages/generic/feishu-gateway/2.0.0/feishu-gateway-linux-arm64",
-            "sha256": "2c9385a0f3177ff0edaf72126dfd90ca3cc03cf7cd9d2fe3dd5e986ed26e1119"
-          }
-        },
-        "args": []
       }
     }
   ],
-  "icon_dark": "_assets/icon_dark.svg"
+  "allowed_hosts": [
+    "open.feishu.cn",
+    "open.larksuite.com"
+  ]
 }
