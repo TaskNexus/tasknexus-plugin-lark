@@ -770,7 +770,7 @@ class FeishuNotificationsCallbacksAndEventsTests(TestCase):
                 {
                     "task_id": self.task.id,
                     "card_title": "客户端 - 内网",
-                    "card_subtitle": "GameProj · 任务 #1",
+                    "card_subtitle": f"GameProj · 任务 #{self.task.id}",
                     "status_tag": "执行完成",
                     "card_color": "green",
                     "message": "**分支**：`release/2.6`",
