@@ -119,6 +119,26 @@ def fetch_bot_info(credentials: dict) -> dict:
 
 MAX_CARD_QRCODE_LINKS = 6
 
+FEISHU_TEXT_TAG_COLOR_MAP = {
+    "grey": "neutral",
+    "gray": "neutral",
+}
+
+FEISHU_ICON_TOKEN_MAP = {
+    "close-circle_outlined": "warning_outlined",
+    "stop_outlined": "info_outlined",
+}
+
+
+def _normalize_feishu_text_tag_color(color: str) -> str:
+    cleaned = str(color or "").strip().lower()
+    return FEISHU_TEXT_TAG_COLOR_MAP.get(cleaned, cleaned or "blue")
+
+
+def _normalize_feishu_icon_token(token: str) -> str:
+    cleaned = str(token or "").strip()
+    return FEISHU_ICON_TOKEN_MAP.get(cleaned, cleaned)
+
 
 def _build_single_qrcode_hero_element(link: dict) -> dict:
     left_elements: list[dict] = []
@@ -140,8 +160,8 @@ def _build_single_qrcode_hero_element(link: dict) -> dict:
             "tag": "img",
             "img_key": str(link["img_key"]),
             "alt": {"tag": "plain_text", "content": str(link.get("label") or "扫码下载")},
-            "custom_width": 104,
-            "scale_type": "fit_horizontal",
+            "scale_type": "crop_center",
+            "size": "104px 104px",
             "corner_radius": "6px",
             "preview": True,
         },
@@ -191,8 +211,8 @@ def _build_multi_qrcode_grid_elements(qr_links: list[dict]) -> list[dict]:
                     "tag": "img",
                     "img_key": str(item["img_key"]),
                     "alt": {"tag": "plain_text", "content": label},
-                    "custom_width": 88,
-                    "scale_type": "fit_horizontal",
+                    "scale_type": "crop_center",
+                    "size": "88px 88px",
                     "corner_radius": "6px",
                     "preview": True,
                 },
@@ -280,7 +300,13 @@ def build_markdown_card(
         elements.append(_build_single_qrcode_hero_element(qr_links[0]))
 
     if content:
-        elements.append({"tag": "markdown", "content": content})
+        normalized_content = (
+            content.replace("<text_tag color='grey'>", "<text_tag color='neutral'>")
+            .replace('<text_tag color="grey">', '<text_tag color="neutral">')
+            .replace("<text_tag color='gray'>", "<text_tag color='neutral'>")
+            .replace('<text_tag color="gray">', '<text_tag color="neutral">')
+        )
+        elements.append({"tag": "markdown", "content": normalized_content})
 
     if len(qr_links) >= 2:
         elements.extend(_build_multi_qrcode_grid_elements(qr_links))
@@ -378,16 +404,20 @@ def build_markdown_card(
     clean_subtitle = str(subtitle or "").strip()
     if clean_subtitle:
         header["subtitle"] = {"tag": "plain_text", "content": clean_subtitle}
-    clean_icon_token = str(icon_token or "").strip()
+    clean_icon_token = _normalize_feishu_icon_token(icon_token)
     if clean_icon_token:
-        header["icon"] = {"tag": "standard_icon", "token": clean_icon_token}
+        header["icon"] = {
+            "tag": "standard_icon",
+            "token": clean_icon_token,
+            "color": _normalize_feishu_text_tag_color(template or "blue"),
+        }
     clean_status_tag = str(status_tag or "").strip()
     if clean_status_tag:
         header["text_tag_list"] = [
             {
                 "tag": "text_tag",
                 "text": {"tag": "plain_text", "content": clean_status_tag},
-                "color": str(status_tag_color or template or "blue").strip(),
+                "color": _normalize_feishu_text_tag_color(status_tag_color or template or "blue"),
             }
         ]
 

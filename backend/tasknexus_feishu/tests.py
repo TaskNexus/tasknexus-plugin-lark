@@ -675,7 +675,11 @@ class FeishuNotificationsCallbacksAndEventsTests(TestCase):
         self.assertEqual(hero_card["header"]["text_tag_list"][0]["text"]["content"], "执行完成")
         self.assertEqual(hero_card["body"]["elements"][0]["tag"], "column_set")
         self.assertEqual(hero_card["body"]["elements"][0]["columns"][0]["background_style"], "blue-50")
-        self.assertEqual(hero_card["body"]["elements"][0]["columns"][1]["elements"][0]["img_key"], "img_hero_1")
+        hero_img = hero_card["body"]["elements"][0]["columns"][1]["elements"][0]
+        self.assertEqual(hero_img["img_key"], "img_hero_1")
+        self.assertEqual(hero_img["scale_type"], "crop_center")
+        self.assertEqual(hero_img["size"], "104px 104px")
+        self.assertNotIn("custom_width", hero_img)
 
         multi_links = [
             {
