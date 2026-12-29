@@ -522,6 +522,13 @@ def prepare_links_with_feishu_qrcodes(
     return prepared
 
 
+def _format_compact_timestamp(started_at: str) -> str:
+    cleaned = str(started_at or "").strip()
+    if len(cleaned) == 19 and cleaned[4] == "-" and cleaned[10] == " " and cleaned[13] == ":":
+        return cleaned[5:16]
+    return cleaned
+
+
 def build_terminal_notification_card(
     payload: dict,
     *,
@@ -538,6 +545,10 @@ def build_terminal_notification_card(
     message = str(payload.get("message") or "").strip()
     error_summary = str(payload.get("error_summary") or "").strip()
     include_detail_button = payload.get("include_detail_button", True) is not False
+    is_structured = payload.get("mode") == "structured"
+    structured_tags = payload.get("tags") if is_structured and isinstance(payload.get("tags"), list) else None
+    structured_fields = payload.get("fields") if is_structured and isinstance(payload.get("fields"), list) else None
+    extra_message = str(payload.get("extra_message") or "").strip() if is_structured else ""
 
     summary_parts = [part for part in (card_title, status_tag) if part]
     summary_text = " · ".join(summary_parts)
@@ -546,13 +557,13 @@ def build_terminal_notification_card(
 
     creator_username = str(payload.get("creator_username") or "").strip()
     duration = str(payload.get("duration") or "").strip()
-    started_at = str(payload.get("started_at") or "").strip()
+    started_at = _format_compact_timestamp(str(payload.get("started_at") or "").strip())
 
     footer_left_parts: list[str] = []
     if is_test:
-        footer_left_parts.append("预览测试")
+        footer_left_parts.append("预览")
     if creator_username:
-        footer_left_parts.append(f"触发人：{creator_username}")
+        footer_left_parts.append(creator_username)
     if duration:
         footer_left_parts.append(f"耗时 {duration}")
     footer_left = " · ".join(footer_left_parts)
@@ -562,11 +573,15 @@ def build_terminal_notification_card(
         content=message,
         template=card_color,
         detail_url=detail_url,
+        detail_button_text="查看详情",
         subtitle=card_subtitle,
         status_tag=status_tag,
         status_tag_color=status_tag_color,
         icon_token=icon_token,
         summary=summary_text,
+        tags=structured_tags,
+        fields=structured_fields,
+        extra_content=extra_message,
         links=links if links is not None else payload.get("links") or [],
         error_summary=error_summary,
         footer_left=footer_left,

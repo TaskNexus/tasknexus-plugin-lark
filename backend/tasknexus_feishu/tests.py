@@ -655,6 +655,16 @@ class FeishuNotificationsCallbacksAndEventsTests(TestCase):
             icon_token="done_outlined",
             summary="客户端 - 内网 · 执行完成",
             content="**构建分支**：`release/2.6`",
+            tags=[
+                {"text": "Android 内网", "color": "blue"},
+                {"text": "已发布内网", "color": "green"},
+            ],
+            fields=[
+                {"label": "构建分支", "value": "`release/2.6`"},
+                {"label": "构建环境", "value": "`dev`"},
+                {"label": "包体类型", "value": "`apk`"},
+                {"label": "更新说明", "value": "这是一段很长的更新说明内容用于验证自动切换为整行展示"},
+            ],
             template="green",
             links=[
                 {
@@ -667,19 +677,33 @@ class FeishuNotificationsCallbacksAndEventsTests(TestCase):
                 }
             ],
             detail_url="https://wf.example.com/tasks/4821",
-            footer_left="触发人：Owner · 耗时 3m 42s",
-            footer_right="2026-12-29 10:00:00",
+            footer_left="Owner · 耗时 3m 42s",
+            footer_right="12-29 10:00",
         )
         self._assert_no_column_corner_radius(hero_card)
         self.assertEqual(hero_card["header"]["subtitle"]["content"], "宝石特攻队 · 任务 #4821")
-        self.assertEqual(hero_card["header"]["text_tag_list"][0]["text"]["content"], "执行完成")
+        self.assertEqual(
+            [item["text"]["content"] for item in hero_card["header"]["text_tag_list"]],
+            ["Android 内网", "已发布内网", "执行完成"],
+        )
+        self.assertEqual(hero_card["body"]["vertical_spacing"], "6px")
         self.assertEqual(hero_card["body"]["elements"][0]["tag"], "column_set")
         self.assertEqual(hero_card["body"]["elements"][0]["columns"][0]["background_style"], "blue-50")
         hero_img = hero_card["body"]["elements"][0]["columns"][1]["elements"][0]
         self.assertEqual(hero_img["img_key"], "img_hero_1")
         self.assertEqual(hero_img["scale_type"], "crop_center")
-        self.assertEqual(hero_img["size"], "104px 104px")
+        self.assertEqual(hero_img["size"], "76px 76px")
         self.assertNotIn("custom_width", hero_img)
+        bisect_rows = [
+            el
+            for el in hero_card["body"]["elements"]
+            if el.get("tag") == "column_set" and el.get("flex_mode") == "bisect"
+        ]
+        self.assertEqual(len(bisect_rows), 1)
+        footer_row = hero_card["body"]["elements"][-1]
+        self.assertEqual(footer_row["tag"], "column_set")
+        self.assertEqual(footer_row["columns"][-1]["elements"][0]["tag"], "button")
+        self.assertEqual(footer_row["columns"][-1]["elements"][0]["size"], "small")
 
         multi_links = [
             {
