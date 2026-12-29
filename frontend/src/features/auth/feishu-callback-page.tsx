@@ -25,7 +25,8 @@ export function FeishuCallbackPage() {
       state.startsWith(FEISHU_SERVER_BIND_STATE_PREFIX)
     if (isBindState) {
       feishuApi.bind(code, state).then(
-        () => {
+        async () => {
+          await useAuthStore.getState().fetchUser().catch(() => null)
           toast.success(t('auth.bindSuccess'))
           navigate('/?settings=integrations&feishu=bound', { replace: true })
         },

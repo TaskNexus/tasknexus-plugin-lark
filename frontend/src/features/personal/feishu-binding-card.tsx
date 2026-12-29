@@ -58,15 +58,12 @@ function BindingDetails({
   return (
     <div className="flex flex-col gap-4">
       <div className="flex items-center gap-4">
-        {binding.feishu_avatar_url ? (
-          <img
-            src={binding.feishu_avatar_url}
-            alt=""
-            className="size-11 shrink-0 rounded-full bg-background-section object-cover"
-          />
-        ) : (
-          <Avatar name={binding.feishu_name || 'FS'} size={40} className="size-11" />
-        )}
+        <Avatar
+          name={binding.feishu_name || 'FS'}
+          src={binding.feishu_avatar_url}
+          size={40}
+          className="size-11"
+        />
         <div className="min-w-0">
           <div className="truncate text-text-primary system-md-semibold">
             {binding.feishu_name || binding.open_id}

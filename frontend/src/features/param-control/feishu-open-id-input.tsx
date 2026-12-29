@@ -1,6 +1,7 @@
-import { useMemo } from 'react'
+import { useMemo, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 import {
+  Avatar,
   Button,
   formatParamValueForTextInput,
   SearchableSelect,
@@ -85,8 +86,21 @@ export function FeishuOpenIdInput({
   const selected = parseFeishuOpenIds(value)
   const known = new Set(state.options.map((option) => option.value))
   const options = [
-    ...state.options,
-    ...selected.filter((item) => !known.has(item)).map((item) => ({ value: item, label: item })),
+    ...state.options.map((option) => ({
+      value: option.value,
+      label: option.label,
+      icon: (
+        <Avatar
+          name={option.label}
+          src={option.avatarUrl}
+          size={20}
+          className="rounded-full"
+        />
+      ),
+    })),
+    ...selected
+      .filter((item) => !known.has(item))
+      .map((item) => ({ value: item, label: item })),
   ]
 
   return (
@@ -143,7 +157,19 @@ export function FeishuUserSelectInput({
   const isTemplate = TEMPLATE_PATTERN.test(textValue)
   const currentOpenId = !isTemplate ? textValue.trim() : ''
   const options = useMemo(() => {
-    const list = [...state.options]
+    const list: Array<{ value: string; label: string; icon?: ReactNode }> =
+      state.options.map((option) => ({
+        value: option.value,
+        label: option.label,
+        icon: (
+          <Avatar
+            name={option.label}
+            src={option.avatarUrl}
+            size={20}
+            className="rounded-full"
+          />
+        ),
+      }))
     if (currentOpenId && !list.some((option) => option.value === currentOpenId)) {
       list.unshift({ value: currentOpenId, label: currentOpenId })
     }

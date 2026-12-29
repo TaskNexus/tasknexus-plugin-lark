@@ -14,6 +14,7 @@ from rest_framework.views import APIView
 from rest_framework_simplejwt.tokens import RefreshToken
 
 from config.permissions import check_platform_permission, check_project_permission
+from plugin_system.sdk.avatars import get_user_avatar_url
 from projects.models import Project, ProjectMember
 from users.models import ExternalUserIdentity
 
@@ -170,7 +171,7 @@ class FeishuBoundUsersView(APIView):
                     "first_name": identity.user.first_name,
                     "feishu_name": identity.display_name,
                     "feishu_openid": identity.external_id,
-                    "avatar_url": identity.avatar_url,
+                    "avatar_url": get_user_avatar_url(identity.user) or identity.avatar_url,
                     "source": "bound",
                 }
             )
@@ -202,6 +203,7 @@ class FeishuBoundUsersView(APIView):
                             "first_name": candidate.first_name,
                             "feishu_name": candidate.first_name or candidate.username,
                             "feishu_openid": open_id,
+                            "avatar_url": get_user_avatar_url(candidate),
                             "source": "email",
                         }
                     )

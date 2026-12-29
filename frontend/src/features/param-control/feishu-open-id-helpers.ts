@@ -44,7 +44,8 @@ export function extractMemberFeishuIdentity(member: ProjectMember) {
   const identity = member.external_identities?.feishu
   const openId = String(identity?.external_id ?? '').trim()
   const displayName = String(identity?.display_name ?? '').trim()
-  return { openId, displayName }
+  const avatarUrl = String(member.avatar_url || identity?.avatar_url || '').trim()
+  return { openId, displayName, avatarUrl }
 }
 
 export function buildFeishuUserLabel(user: {
@@ -61,13 +62,19 @@ export function buildFeishuUserLabel(user: {
   return feishuName || platformName || String(user.feishu_openid ?? '').trim()
 }
 
+export type FeishuUserOption = {
+  value: string
+  label: string
+  avatarUrl?: string
+}
+
 export function buildFeishuOptionsFromMembers(
   members: ProjectMember[],
-): Array<{ value: string; label: string }> {
+): FeishuUserOption[] {
   const seen = new Set<string>()
-  const options: Array<{ value: string; label: string }> = []
+  const options: FeishuUserOption[] = []
   members.forEach((member) => {
-    const { openId, displayName } = extractMemberFeishuIdentity(member)
+    const { openId, displayName, avatarUrl } = extractMemberFeishuIdentity(member)
     if (!openId || seen.has(openId)) return
     seen.add(openId)
     options.push({
@@ -78,6 +85,7 @@ export function buildFeishuOptionsFromMembers(
         feishu_name: displayName,
         feishu_openid: openId,
       }),
+      ...(avatarUrl ? { avatarUrl } : {}),
     })
   })
   return options.sort((left, right) => left.label.localeCompare(right.label, 'zh-Hans-CN'))
@@ -85,33 +93,56 @@ export function buildFeishuOptionsFromMembers(
 
 export function buildFeishuOptionsFromBoundUsers(
   users: FeishuBoundUser[],
-): Array<{ value: string; label: string }> {
+): FeishuUserOption[] {
   return users
     .map((user) => ({ user, openId: String(user.feishu_openid ?? '').trim() }))
     .filter(({ openId }) => Boolean(openId))
-    .map(({ user, openId }) => ({ value: openId, label: buildFeishuUserLabel(user) }))
+    .map(({ user, openId }) => {
+      const avatarUrl = String(user.avatar_url ?? '').trim()
+      return {
+        value: openId,
+        label: buildFeishuUserLabel(user),
+        ...(avatarUrl ? { avatarUrl } : {}),
+      }
+    })
 }
 
 export function mergeFeishuUserOptions(
-  primaryOptions: Array<{ value: string; label: string }>,
+  primaryOptions: FeishuUserOption[],
   boundUsers: FeishuBoundUser[] = [],
   directoryUsers: FeishuDirectoryUser[] = [],
-): Array<{ value: string; label: string }> {
-  const seen = new Set<string>()
-  const merged: Array<{ value: string; label: string }> = []
+): FeishuUserOption[] {
+  const byValue = new Map<string, FeishuUserOption>()
 
-  const append = (value: string, label: string) => {
+  const append = (value: string, label: string, avatarUrl?: string) => {
     const cleaned = value.trim()
-    if (!cleaned || seen.has(cleaned)) return
-    seen.add(cleaned)
-    merged.push({ value: cleaned, label: label.trim() || cleaned })
+    if (!cleaned) return
+    const cleanedAvatar = String(avatarUrl ?? '').trim()
+    const existing = byValue.get(cleaned)
+    if (existing) {
+      if (!existing.avatarUrl && cleanedAvatar) {
+        existing.avatarUrl = cleanedAvatar
+      }
+      return
+    }
+    byValue.set(cleaned, {
+      value: cleaned,
+      label: label.trim() || cleaned,
+      ...(cleanedAvatar ? { avatarUrl: cleanedAvatar } : {}),
+    })
   }
 
-  primaryOptions.forEach((option) => append(option.value, option.label))
-  buildFeishuOptionsFromBoundUsers(boundUsers).forEach((option) => append(option.value, option.label))
-  directoryUsers.forEach((user) => append(user.open_id, user.name || user.open_id))
+  primaryOptions.forEach((option) => append(option.value, option.label, option.avatarUrl))
+  buildFeishuOptionsFromBoundUsers(boundUsers).forEach((option) =>
+    append(option.value, option.label, option.avatarUrl),
+  )
+  directoryUsers.forEach((user) =>
+    append(user.open_id, user.name || user.open_id, user.avatar_url),
+  )
 
-  return merged.sort((left, right) => left.label.localeCompare(right.label, 'zh-Hans-CN'))
+  return Array.from(byValue.values()).sort((left, right) =>
+    left.label.localeCompare(right.label, 'zh-Hans-CN'),
+  )
 }
 
 export function buildFeishuChatOptions(

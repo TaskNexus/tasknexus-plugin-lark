@@ -8,6 +8,7 @@ from django.core.cache import cache
 import requests
 
 from plugin_system.crypto import decrypt_secret, encrypt_secret
+from plugin_system.sdk.avatars import sync_user_avatar_from_url_if_empty
 from projects.models import Project, ProjectMember, ProjectPluginConfig
 from time_utils.utils import now
 from users.models import ExternalUserIdentity
@@ -349,6 +350,7 @@ def find_or_create_feishu_user(
             "extra": extra,
         },
     )
+    sync_user_avatar_from_url_if_empty(user, normalized_avatar, source=PLUGIN_ID)
     return user
 
 
@@ -410,6 +412,7 @@ def bind_feishu_account(
             "extra": extra,
         },
     )
+    sync_user_avatar_from_url_if_empty(user, avatar_url, source=PLUGIN_ID)
     return identity
 
 

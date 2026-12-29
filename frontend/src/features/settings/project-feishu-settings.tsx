@@ -298,15 +298,11 @@ export function ProjectFeishuSettingsPanel({
 
   const connectionLeading =
     testResult?.ok && testResult.bot ? (
-      testResult.bot.avatar_url ? (
-        <img
-          src={testResult.bot.avatar_url}
-          alt=""
-          className="size-8 shrink-0 rounded-full object-cover"
-        />
-      ) : (
-        <Avatar name={testResult.bot.app_name || 'Bot'} size={32} />
-      )
+      <Avatar
+        name={testResult.bot.app_name || 'Bot'}
+        src={testResult.bot.avatar_url}
+        size={32}
+      />
     ) : undefined
 
   return (

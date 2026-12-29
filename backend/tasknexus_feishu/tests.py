@@ -1087,3 +1087,41 @@ class FeishuViewsTests(APITestCase):
         delivered_json = json.dumps(delivered[0]["card"], ensure_ascii=False)
         self.assertIn("https://wf.devops.gem.io/ai/sessions/123", delivered_json)
         self.assertNotIn('"callback"', delivered_json)
+
+    def test_oauth_login_and_bind_auto_sync_avatar_only_when_empty(self):
+        from tasknexus_feishu.oauth import bind_feishu_account, find_or_create_feishu_user
+
+        with patch("tasknexus_feishu.oauth.sync_user_avatar_from_url_if_empty") as sync_mock:
+            created_user = find_or_create_feishu_user(
+                open_id="ou_auto_avatar_login",
+                name="飞书登录用户",
+                avatar_url="https://cdn.feishu.cn/login-avatar.png",
+            )
+            sync_mock.assert_called_once_with(
+                created_user,
+                "https://cdn.feishu.cn/login-avatar.png",
+                source="feishu",
+            )
+
+        with (
+            patch(
+                "tasknexus_feishu.oauth.FeishuOAuthService.exchange_code_for_token",
+                return_value={"access_token": "tok_bind_1", "expires_in": 3600},
+            ),
+            patch(
+                "tasknexus_feishu.oauth.FeishuOAuthService.get_user_info",
+                return_value={
+                    "open_id": "ou_auto_avatar_bind",
+                    "union_id": "on_bind_1",
+                    "name": "飞书绑定用户",
+                    "avatar_big": "https://cdn.feishu.cn/bind-avatar.png",
+                },
+            ),
+            patch("tasknexus_feishu.oauth.sync_user_avatar_from_url_if_empty") as bind_sync_mock,
+        ):
+            bind_feishu_account(self.owner, "code_123")
+            bind_sync_mock.assert_called_once_with(
+                self.owner,
+                "https://cdn.feishu.cn/bind-avatar.png",
+                source="feishu",
+            )
