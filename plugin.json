@@ -1,7 +1,7 @@
 {
   "id": "feishu",
   "name": "飞书集成",
-  "version": "2.2.3",
+  "version": "2.2.4",
   "description": "提供飞书/Lark 多域名与项目级凭证覆盖、扫码与 OAuth 令牌自动刷新、第三方账号环境变量注入、群聊与通讯录参数控件、Card 2.0 表单直批与话题加急通知、链接预览与 ChatOps、文件推送、官方审批 V4、独立托管长连接网关、跨插件服务与 MCP 工具。",
   "author": "TaskNexus",
   "homepage": "https://github.com/TaskNexus/tasknexus-plugin-lark",
@@ -175,7 +175,7 @@
       "code": "feishu_send_card",
       "name": "发送飞书交互卡片",
       "category": "协作",
-      "version": "2.2.3",
+      "version": "2.2.4",
       "description": "向飞书群聊或个人发送 Card 2.0 消息卡片",
       "inputs_schema": {
         "type": "object",
@@ -316,7 +316,7 @@
       "code": "feishu_send_file",
       "name": "发送飞书文件",
       "category": "协作",
-      "version": "2.2.3",
+      "version": "2.2.4",
       "description": "上传并向飞书会话发送文件附件",
       "inputs_schema": {
         "type": "object",
@@ -391,7 +391,7 @@
       "code": "feishu_create_approval",
       "name": "发起飞书审批",
       "category": "协作",
-      "version": "2.2.3",
+      "version": "2.2.4",
       "description": "发起飞书审批实例并在完成后回调唤醒工作流",
       "inputs_schema": {
         "type": "object",
